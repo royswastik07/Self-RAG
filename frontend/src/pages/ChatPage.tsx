@@ -1,25 +1,57 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
-import { chat, getDatasets } from '../services/api';
-import { Send, Bot, User, BrainCircuit, FileText, CheckCircle2, AlertCircle } from 'lucide-react';
+import { chat, getDatasets, getDatasetSession, getSessionMessages } from '../services/api';
+import { Send, Bot, BrainCircuit, FileText, CheckCircle2, AlertCircle, History } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 
 export default function ChatPage() {
   const [messages, setMessages] = useState<any[]>([]);
   const [input, setInput] = useState('');
   const [selectedDataset, setSelectedDataset] = useState<number | undefined>(undefined);
+  const [sessionId, setSessionId] = useState<string | undefined>(undefined);
   const [selectedMessageIdx, setSelectedMessageIdx] = useState<number | null>(null);
+  const [historyLoaded, setHistoryLoaded] = useState(false);
   
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   const { data: datasets } = useQuery({ queryKey: ['datasets'], queryFn: getDatasets });
 
+  // When user selects a dataset, get/create session and load history
+  useEffect(() => {
+    if (!selectedDataset) {
+      setMessages([]);
+      setSessionId(undefined);
+      setHistoryLoaded(false);
+      return;
+    }
+
+    setHistoryLoaded(false);
+    setMessages([]);
+
+    getDatasetSession(selectedDataset).then(async ({ session_id }) => {
+      setSessionId(session_id);
+      const history = await getSessionMessages(session_id);
+      if (history.length > 0) {
+        // Restore history: merge user+assistant pairs into our message format
+        const restored: any[] = [];
+        for (let i = 0; i < history.length; i += 2) {
+          restored.push({ role: 'user', content: history[i].content });
+          if (history[i + 1]) {
+            restored.push({ role: 'assistant', content: history[i + 1].content, sources: [], reflections: null });
+          }
+        }
+        setMessages(restored);
+      }
+      setHistoryLoaded(true);
+    });
+  }, [selectedDataset]);
+
   const chatMutation = useMutation({
-    mutationFn: (query: string) => chat(query, selectedDataset, messages.length > 0 ? messages[0].session_id : undefined),
+    mutationFn: (query: string) => chat(query, selectedDataset, sessionId),
     onSuccess: (data) => {
+      setSessionId(data.session_id);
       setMessages(prev => {
         const newMsgs = [...prev];
-        // Find the loading message and update it
         const lastMsg = newMsgs[newMsgs.length - 1];
         if (lastMsg.isLoading) {
           lastMsg.isLoading = false;
@@ -29,7 +61,7 @@ export default function ChatPage() {
         }
         return newMsgs;
       });
-      setSelectedMessageIdx(messages.length); // Select the newly updated AI message
+      setSelectedMessageIdx(messages.length);
     },
     onError: () => {
       setMessages(prev => {
@@ -62,19 +94,28 @@ export default function ChatPage() {
   };
 
   const selectedAiMessage = selectedMessageIdx !== null ? messages[selectedMessageIdx] : null;
+  const historyCount = messages.filter(m => m.role === 'user').length;
 
   return (
     <div className="flex h-full p-4 gap-4 relative">
       {/* Main Chat Area */}
       <div className="flex-1 flex flex-col gap-4 max-w-4xl mx-auto w-full">
         <div className="glass-panel p-4 flex justify-between items-center z-10 shrink-0">
-          <h2 className="text-xl font-bold text-slate-800">Chat</h2>
+          <div className="flex items-center gap-3">
+            <h2 className="text-xl font-bold text-slate-800">Chat</h2>
+            {historyLoaded && historyCount > 0 && (
+              <span className="flex items-center gap-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-full">
+                <History className="w-3.5 h-3.5" />
+                {historyCount} previous {historyCount === 1 ? 'turn' : 'turns'} restored
+              </span>
+            )}
+          </div>
           <select 
             className="bg-white/50 border border-slate-200 rounded-lg px-3 py-1.5 text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
             value={selectedDataset || ''}
             onChange={(e) => setSelectedDataset(e.target.value ? Number(e.target.value) : undefined)}
           >
-            <option value="">All Datasets</option>
+            <option value="">Select a Dataset</option>
             {datasets?.map((ds: any) => (
               <option key={ds.id} value={ds.id}>{ds.name}</option>
             ))}
@@ -86,7 +127,7 @@ export default function ChatPage() {
             {messages.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-slate-400 gap-4">
                 <Bot className="w-16 h-16 opacity-20" />
-                <p>Ask a question based on your documents...</p>
+                <p>{selectedDataset ? 'Ask a question based on your documents...' : 'Select a dataset to start chatting'}</p>
               </div>
             ) : (
               messages.map((msg, idx) => (
@@ -142,13 +183,13 @@ export default function ChatPage() {
                 type="text"
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                placeholder="Ask about your documents..."
-                disabled={chatMutation.isPending}
+                placeholder={selectedDataset ? "Ask about your documents..." : "Select a dataset first..."}
+                disabled={chatMutation.isPending || !selectedDataset}
                 className="flex-1 rounded-xl border border-slate-200 bg-white/80 px-4 py-3 outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all shadow-inner disabled:opacity-50"
               />
               <button 
                 type="submit" 
-                disabled={chatMutation.isPending || !input.trim()}
+                disabled={chatMutation.isPending || !input.trim() || !selectedDataset}
                 className="bg-slate-900 text-white p-3 rounded-xl hover:bg-slate-800 transition-all shadow-md disabled:opacity-50 flex items-center justify-center w-12"
               >
                 <Send className="w-5 h-5" />

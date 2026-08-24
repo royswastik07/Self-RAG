@@ -56,3 +56,13 @@ export const getStats = async () => {
   const res = await api.get('/stats');
   return res.data;
 };
+
+export const getDatasetSession = async (datasetId: number) => {
+  const res = await api.get(`/datasets/${datasetId}/session`);
+  return res.data as { session_id: string; turn_count: number };
+};
+
+export const getSessionMessages = async (sessionId: string) => {
+  const res = await api.get(`/sessions/${sessionId}/messages`);
+  return res.data as { role: 'user' | 'assistant'; content: string; id: string }[];
+};
