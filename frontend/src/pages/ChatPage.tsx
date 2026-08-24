@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { chat, getDatasets, getDatasetSessions, createSession, deleteSession, renameSession, getSessionMessages } from '../services/api';
-import { Send, Bot, BrainCircuit, FileText, CheckCircle2, AlertCircle, Plus, MessageSquare, Trash2, Pencil, Check, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Send, Bot, BrainCircuit, FileText, CheckCircle2, AlertCircle, Plus, MessageSquare, Trash2, Pencil, Check, ChevronLeft, ChevronRight, PanelLeft } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 
 export default function ChatPage() {
@@ -176,12 +176,12 @@ export default function ChatPage() {
     <div className="flex h-full p-4 gap-4 relative overflow-hidden">
       
       {/* 1. Left Sidebar: Conversation History */}
-      <div className={`transition-all duration-300 flex flex-col shrink-0 ${sidebarOpen ? 'w-64' : 'w-12'}`}>
+      <div className={`transition-all duration-300 flex flex-col shrink-0 ${sidebarOpen ? 'w-64' : 'w-14'}`}>
         <div className="glass-panel h-full flex flex-col overflow-hidden">
           
           {/* Sidebar Top Controls */}
-          <div className="p-3 border-b border-white/20 flex justify-between items-center bg-white/40 backdrop-blur-md">
-            {sidebarOpen ? (
+          {sidebarOpen ? (
+            <div className="p-3 border-b border-white/20 flex justify-between items-center gap-2 bg-white/40 backdrop-blur-md">
               <button
                 onClick={() => selectedDataset && newChatMutation.mutate(selectedDataset)}
                 disabled={!selectedDataset || newChatMutation.isPending}
@@ -190,25 +190,34 @@ export default function ChatPage() {
                 <Plus className="w-4 h-4" />
                 New Chat
               </button>
-            ) : (
+
+              <button
+                onClick={() => setSidebarOpen(false)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-md transition-colors shrink-0"
+                title="Collapse sidebar"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+            </div>
+          ) : (
+            <div className="p-2 border-b border-white/20 flex flex-col items-center gap-2 bg-white/40 backdrop-blur-md">
+              <button
+                onClick={() => setSidebarOpen(true)}
+                className="p-2 text-slate-600 hover:text-slate-900 hover:bg-white/60 rounded-lg transition-colors"
+                title="Expand sidebar"
+              >
+                <PanelLeft className="w-5 h-5" />
+              </button>
               <button
                 onClick={() => selectedDataset && newChatMutation.mutate(selectedDataset)}
                 disabled={!selectedDataset}
                 title="New Chat"
-                className="w-full bg-slate-900 text-white p-2 rounded-lg flex items-center justify-center hover:bg-slate-800 disabled:opacity-50"
+                className="bg-slate-900 text-white p-2 rounded-lg flex items-center justify-center hover:bg-slate-800 disabled:opacity-50"
               >
                 <Plus className="w-4 h-4" />
               </button>
-            )}
-            
-            <button
-              onClick={() => setSidebarOpen(!sidebarOpen)}
-              className="p-1.5 text-slate-400 hover:text-slate-700 rounded-md transition-colors ml-1"
-              title={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
-            >
-              {sidebarOpen ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
-            </button>
-          </div>
+            </div>
+          )}
 
           {/* Session List */}
           {sidebarOpen && (
@@ -302,9 +311,19 @@ export default function ChatPage() {
         {/* Header Bar */}
         <div className="glass-panel p-4 flex justify-between items-center z-10 shrink-0">
           <div className="flex items-center gap-3">
+            {!sidebarOpen && (
+              <button
+                onClick={() => setSidebarOpen(true)}
+                className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-white/60 rounded-lg transition-colors flex items-center gap-1.5 text-xs font-medium border border-slate-200 shadow-sm"
+                title="Open conversation history"
+              >
+                <PanelLeft className="w-4 h-4 text-emerald-600" />
+                <span>History</span>
+              </button>
+            )}
             <h2 className="text-xl font-bold text-slate-800">Chat</h2>
             {activeSessionId && (
-              <span className="text-xs text-slate-500 font-medium bg-slate-100 px-2.5 py-1 rounded-full border border-slate-200">
+              <span className="text-xs text-slate-500 font-medium bg-slate-100 px-2.5 py-1 rounded-full border border-slate-200 truncate max-w-[200px]">
                 {sessions?.find(s => s.id === activeSessionId)?.title || "Active Session"}
               </span>
             )}
