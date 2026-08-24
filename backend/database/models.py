@@ -10,6 +10,7 @@ class Session(Base):
 
     id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
     dataset_id = Column(Integer, ForeignKey("datasets.id", ondelete="CASCADE"))
+    title = Column(String, default="New Conversation")
     rolling_summary = Column(Text, nullable=True)
     entity_register = Column(Text, nullable=True, default="{}")
     turn_count = Column(Integer, default=0)

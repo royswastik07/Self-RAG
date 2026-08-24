@@ -57,9 +57,19 @@ export const getStats = async () => {
   return res.data;
 };
 
-export const getDatasetSession = async (datasetId: number) => {
-  const res = await api.get(`/datasets/${datasetId}/session`);
-  return res.data as { session_id: string; turn_count: number };
+export const getDatasetSessions = async (datasetId: number) => {
+  const res = await api.get(`/datasets/${datasetId}/sessions`);
+  return res.data as { id: string; dataset_id: number; title: string; turn_count: number; updated_at: string }[];
+};
+
+export const createSession = async (datasetId: number) => {
+  const res = await api.post(`/datasets/${datasetId}/sessions`);
+  return res.data as { id: string; dataset_id: number; title: string; turn_count: number };
+};
+
+export const deleteSession = async (sessionId: string) => {
+  const res = await api.delete(`/sessions/${sessionId}`);
+  return res.data;
 };
 
 export const getSessionMessages = async (sessionId: string) => {

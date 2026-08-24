@@ -150,8 +150,8 @@ async def upload_document(
 
 @router.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
-    # Load or create session for this dataset
-    session = await memory_service.get_or_create_session(request.dataset_id, db)
+    # Load or create session (uses requested session_id if provided)
+    session = await memory_service.get_or_create_session(request.dataset_id, db, session_id=request.session_id)
     
     # Load memory context (summary + entities + recent messages)
     memory_context = await memory_service.load_memory_context(session, db)
@@ -213,7 +213,7 @@ async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
         final_answer = "I could not find sufficient evidence in the uploaded documents."
 
     # Save message + update memory (triggers summarizer every N turns)
-    await memory_service.save_message(session.id, request.query, final_answer, db)
+    await memory_service.save_message(session, request.query, final_answer, db)
     await memory_service.update_memory(session, db)
     
     # Save reflections to DB
@@ -253,16 +253,49 @@ async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
     )
 
 
-@router.get("/datasets/{dataset_id}/session")
-async def get_dataset_session(dataset_id: int, db: AsyncSession = Depends(get_db)):
-    """Get or create the session for a dataset. Called by frontend on page load."""
-    session = await memory_service.get_or_create_session(dataset_id, db)
-    return {"session_id": session.id, "turn_count": session.turn_count}
+@router.get("/datasets/{dataset_id}/sessions")
+async def get_dataset_sessions(dataset_id: int, db: AsyncSession = Depends(get_db)):
+    """List all chat sessions for a dataset."""
+    sessions = await memory_service.get_sessions_for_dataset(dataset_id, db)
+    return [
+        {
+            "id": s.id,
+            "dataset_id": s.dataset_id,
+            "title": s.title or "New Conversation",
+            "turn_count": s.turn_count or 0,
+            "created_at": s.created_at,
+            "updated_at": s.updated_at
+        }
+        for s in sessions
+    ]
+
+
+@router.post("/datasets/{dataset_id}/sessions")
+async def create_dataset_session(dataset_id: int, db: AsyncSession = Depends(get_db)):
+    """Create a new chat session for a dataset."""
+    session = await memory_service.create_session(dataset_id, db)
+    return {
+        "id": session.id,
+        "dataset_id": session.dataset_id,
+        "title": session.title,
+        "turn_count": session.turn_count,
+        "created_at": session.created_at,
+        "updated_at": session.updated_at
+    }
+
+
+@router.delete("/sessions/{session_id}")
+async def delete_session(session_id: str, db: AsyncSession = Depends(get_db)):
+    """Delete a chat session and all its messages."""
+    deleted = await memory_service.delete_session(session_id, db)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return {"message": "Session deleted successfully"}
 
 
 @router.get("/sessions/{session_id}/messages")
 async def get_session_messages(session_id: str, db: AsyncSession = Depends(get_db)):
-    """Load full chat history for a session (for rehydrating UI on page refresh)."""
+    """Load full chat history for a session (for rehydrating UI)."""
     result = await db.execute(
         select(ChatHistory)
         .where(ChatHistory.session_id == session_id)
@@ -270,10 +303,6 @@ async def get_session_messages(session_id: str, db: AsyncSession = Depends(get_d
     )
     messages = result.scalars().all()
     return [
-        {"role": "user", "content": m.user_query, "id": m.id}
-        for m in messages
-        for _ in [None]  # flatten to alternating user/ai
-    ] and [
         item
         for m in messages
         for item in [
@@ -281,3 +310,4 @@ async def get_session_messages(session_id: str, db: AsyncSession = Depends(get_d
             {"role": "assistant", "content": m.final_answer, "id": str(m.id) + "_a"}
         ]
     ]
+

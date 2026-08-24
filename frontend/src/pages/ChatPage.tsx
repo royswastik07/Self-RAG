@@ -1,55 +1,106 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { useMutation, useQuery } from '@tanstack/react-query';
-import { chat, getDatasets, getDatasetSession, getSessionMessages } from '../services/api';
-import { Send, Bot, BrainCircuit, FileText, CheckCircle2, AlertCircle, History } from 'lucide-react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { chat, getDatasets, getDatasetSessions, createSession, deleteSession, getSessionMessages } from '../services/api';
+import { Send, Bot, BrainCircuit, FileText, CheckCircle2, AlertCircle, Plus, MessageSquare, Trash2, ChevronLeft, ChevronRight } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 
 export default function ChatPage() {
+  const queryClient = useQueryClient();
   const [messages, setMessages] = useState<any[]>([]);
   const [input, setInput] = useState('');
   const [selectedDataset, setSelectedDataset] = useState<number | undefined>(undefined);
-  const [sessionId, setSessionId] = useState<string | undefined>(undefined);
+  const [activeSessionId, setActiveSessionId] = useState<string | undefined>(undefined);
   const [selectedMessageIdx, setSelectedMessageIdx] = useState<number | null>(null);
-  const [historyLoaded, setHistoryLoaded] = useState(false);
-  
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
+  // Fetch Datasets
   const { data: datasets } = useQuery({ queryKey: ['datasets'], queryFn: getDatasets });
 
-  // When user selects a dataset, get/create session and load history
+  // Fetch Sessions for selected dataset
+  const { data: sessions, isLoading: sessionsLoading } = useQuery({
+    queryKey: ['sessions', selectedDataset],
+    queryFn: () => (selectedDataset ? getDatasetSessions(selectedDataset) : Promise.resolve([])),
+    enabled: !!selectedDataset,
+  });
+
+  // When dataset changes, auto-select the most recent session or create one
   useEffect(() => {
     if (!selectedDataset) {
       setMessages([]);
-      setSessionId(undefined);
-      setHistoryLoaded(false);
+      setActiveSessionId(undefined);
       return;
     }
 
-    setHistoryLoaded(false);
-    setMessages([]);
-
-    getDatasetSession(selectedDataset).then(async ({ session_id }) => {
-      setSessionId(session_id);
-      const history = await getSessionMessages(session_id);
-      if (history.length > 0) {
-        // Restore history: merge user+assistant pairs into our message format
-        const restored: any[] = [];
-        for (let i = 0; i < history.length; i += 2) {
-          restored.push({ role: 'user', content: history[i].content });
-          if (history[i + 1]) {
-            restored.push({ role: 'assistant', content: history[i + 1].content, sources: [], reflections: null });
-          }
-        }
-        setMessages(restored);
+    getDatasetSessions(selectedDataset).then(async (sessionList) => {
+      if (sessionList && sessionList.length > 0) {
+        const latest = sessionList[0];
+        setActiveSessionId(latest.id);
+        await loadSessionMessages(latest.id);
+      } else {
+        // Create initial session if none exist
+        const newSess = await createSession(selectedDataset);
+        queryClient.invalidateQueries({ queryKey: ['sessions', selectedDataset] });
+        setActiveSessionId(newSess.id);
+        setMessages([]);
       }
-      setHistoryLoaded(true);
     });
   }, [selectedDataset]);
 
+  // Helper to load session messages
+  const loadSessionMessages = async (sessionId: string) => {
+    const history = await getSessionMessages(sessionId);
+    const restored: any[] = [];
+    for (let i = 0; i < history.length; i += 2) {
+      restored.push({ role: 'user', content: history[i].content });
+      if (history[i + 1]) {
+        restored.push({ role: 'assistant', content: history[i + 1].content, sources: [], reflections: null });
+      }
+    }
+    setMessages(restored);
+  };
+
+  // Create new session mutation
+  const newChatMutation = useMutation({
+    mutationFn: (datasetId: number) => createSession(datasetId),
+    onSuccess: (newSess) => {
+      queryClient.invalidateQueries({ queryKey: ['sessions', selectedDataset] });
+      setActiveSessionId(newSess.id);
+      setMessages([]);
+      setSelectedMessageIdx(null);
+    }
+  });
+
+  // Delete session mutation
+  const deleteSessionMutation = useMutation({
+    mutationFn: (sessionId: string) => deleteSession(sessionId),
+    onSuccess: (_, deletedId) => {
+      queryClient.invalidateQueries({ queryKey: ['sessions', selectedDataset] });
+      if (activeSessionId === deletedId) {
+        // If deleted active session, pick remaining or clear
+        const remaining = sessions?.filter(s => s.id !== deletedId);
+        if (remaining && remaining.length > 0) {
+          setActiveSessionId(remaining[0].id);
+          loadSessionMessages(remaining[0].id);
+        } else if (selectedDataset) {
+          newChatMutation.mutate(selectedDataset);
+        } else {
+          setActiveSessionId(undefined);
+          setMessages([]);
+        }
+      }
+    }
+  });
+
+  // Chat mutation
   const chatMutation = useMutation({
-    mutationFn: (query: string) => chat(query, selectedDataset, sessionId),
+    mutationFn: (query: string) => chat(query, selectedDataset, activeSessionId),
     onSuccess: (data) => {
-      setSessionId(data.session_id);
+      setActiveSessionId(data.session_id);
+      // Refresh session list so updated title & turn count appear in sidebar
+      queryClient.invalidateQueries({ queryKey: ['sessions', selectedDataset] });
+      
       setMessages(prev => {
         const newMsgs = [...prev];
         const lastMsg = newMsgs[newMsgs.length - 1];
@@ -82,7 +133,7 @@ export default function ChatPage() {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!input.trim()) return;
+    if (!input.trim() || !selectedDataset) return;
 
     setMessages(prev => [
       ...prev,
@@ -93,23 +144,114 @@ export default function ChatPage() {
     setInput('');
   };
 
+  const handleSelectSession = async (sessId: string) => {
+    setActiveSessionId(sessId);
+    setSelectedMessageIdx(null);
+    await loadSessionMessages(sessId);
+  };
+
   const selectedAiMessage = selectedMessageIdx !== null ? messages[selectedMessageIdx] : null;
-  const historyCount = messages.filter(m => m.role === 'user').length;
 
   return (
-    <div className="flex h-full p-4 gap-4 relative">
-      {/* Main Chat Area */}
-      <div className="flex-1 flex flex-col gap-4 max-w-4xl mx-auto w-full">
+    <div className="flex h-full p-4 gap-4 relative overflow-hidden">
+      
+      {/* 1. Left Sidebar: Conversation History */}
+      <div className={`transition-all duration-300 flex flex-col shrink-0 ${sidebarOpen ? 'w-64' : 'w-12'}`}>
+        <div className="glass-panel h-full flex flex-col overflow-hidden">
+          
+          {/* Sidebar Top Controls */}
+          <div className="p-3 border-b border-white/20 flex justify-between items-center bg-white/40 backdrop-blur-md">
+            {sidebarOpen ? (
+              <button
+                onClick={() => selectedDataset && newChatMutation.mutate(selectedDataset)}
+                disabled={!selectedDataset || newChatMutation.isPending}
+                className="flex-1 bg-slate-900 text-white text-xs font-semibold py-2 px-3 rounded-lg flex items-center justify-center gap-2 hover:bg-slate-800 disabled:opacity-50 transition-all shadow-sm"
+              >
+                <Plus className="w-4 h-4" />
+                New Chat
+              </button>
+            ) : (
+              <button
+                onClick={() => selectedDataset && newChatMutation.mutate(selectedDataset)}
+                disabled={!selectedDataset}
+                title="New Chat"
+                className="w-full bg-slate-900 text-white p-2 rounded-lg flex items-center justify-center hover:bg-slate-800 disabled:opacity-50"
+              >
+                <Plus className="w-4 h-4" />
+              </button>
+            )}
+            
+            <button
+              onClick={() => setSidebarOpen(!sidebarOpen)}
+              className="p-1.5 text-slate-400 hover:text-slate-700 rounded-md transition-colors ml-1"
+              title={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
+            >
+              {sidebarOpen ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+            </button>
+          </div>
+
+          {/* Session List */}
+          {sidebarOpen && (
+            <div className="flex-1 overflow-y-auto custom-scrollbar p-2 space-y-1">
+              {!selectedDataset ? (
+                <div className="text-center p-4 text-xs text-slate-400">
+                  Select a dataset to view chat history
+                </div>
+              ) : sessionsLoading ? (
+                <div className="text-center p-4 text-xs text-slate-400">Loading history...</div>
+              ) : sessions?.length === 0 ? (
+                <div className="text-center p-4 text-xs text-slate-400">No past conversations</div>
+              ) : (
+                sessions?.map((sess) => (
+                  <div
+                    key={sess.id}
+                    onClick={() => handleSelectSession(sess.id)}
+                    className={`group relative p-2.5 rounded-lg text-xs cursor-pointer transition-all flex items-center justify-between gap-2 border ${
+                      activeSessionId === sess.id
+                        ? 'bg-emerald-50/80 border-emerald-300 text-emerald-950 font-semibold shadow-sm'
+                        : 'border-transparent text-slate-600 hover:bg-white/60 hover:text-slate-900'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 truncate flex-1 min-w-0">
+                      <MessageSquare className={`w-3.5 h-3.5 shrink-0 ${activeSessionId === sess.id ? 'text-emerald-600' : 'text-slate-400'}`} />
+                      <span className="truncate">{sess.title}</span>
+                    </div>
+
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (window.confirm(`Delete conversation "${sess.title}"?`)) {
+                          deleteSessionMutation.mutate(sess.id);
+                        }
+                      }}
+                      className="opacity-0 group-hover:opacity-100 p-1 text-slate-400 hover:text-red-500 rounded hover:bg-red-50 transition-all shrink-0"
+                      title="Delete chat"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+        </div>
+      </div>
+
+      {/* 2. Main Chat Area */}
+      <div className="flex-1 flex flex-col gap-4 max-w-4xl mx-auto w-full min-w-0">
+        
+        {/* Header Bar */}
         <div className="glass-panel p-4 flex justify-between items-center z-10 shrink-0">
           <div className="flex items-center gap-3">
             <h2 className="text-xl font-bold text-slate-800">Chat</h2>
-            {historyLoaded && historyCount > 0 && (
-              <span className="flex items-center gap-1.5 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-full">
-                <History className="w-3.5 h-3.5" />
-                {historyCount} previous {historyCount === 1 ? 'turn' : 'turns'} restored
+            {activeSessionId && (
+              <span className="text-xs text-slate-500 font-medium bg-slate-100 px-2.5 py-1 rounded-full border border-slate-200">
+                {sessions?.find(s => s.id === activeSessionId)?.title || "Active Session"}
               </span>
             )}
           </div>
+
           <select 
             className="bg-white/50 border border-slate-200 rounded-lg px-3 py-1.5 text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
             value={selectedDataset || ''}
@@ -122,12 +264,13 @@ export default function ChatPage() {
           </select>
         </div>
 
+        {/* Message Container */}
         <div className="glass-panel flex-1 flex flex-col overflow-hidden relative">
           <div className="flex-1 overflow-y-auto p-6 space-y-6 custom-scrollbar">
             {messages.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-slate-400 gap-4">
                 <Bot className="w-16 h-16 opacity-20" />
-                <p>{selectedDataset ? 'Ask a question based on your documents...' : 'Select a dataset to start chatting'}</p>
+                <p>{selectedDataset ? 'Ask a question based on your documents...' : 'Select a dataset from the dropdown to start'}</p>
               </div>
             ) : (
               messages.map((msg, idx) => (
@@ -177,6 +320,7 @@ export default function ChatPage() {
             <div ref={messagesEndRef} />
           </div>
 
+          {/* Form Input */}
           <div className="p-4 bg-white/40 border-t border-white/20 backdrop-blur-md">
             <form onSubmit={handleSubmit} className="flex gap-2">
               <input
@@ -199,8 +343,8 @@ export default function ChatPage() {
         </div>
       </div>
 
-      {/* Side Panel: Reflection & Sources */}
-      <div className={`w-96 shrink-0 transition-all duration-300 ${selectedAiMessage ? 'opacity-100 translate-x-0' : 'opacity-0 translate-x-8 pointer-events-none absolute right-4 h-full'}`}>
+      {/* 3. Right Side Panel: Reflection & Sources */}
+      <div className={`w-80 shrink-0 transition-all duration-300 ${selectedAiMessage ? 'opacity-100 translate-x-0' : 'opacity-0 translate-x-8 pointer-events-none absolute right-4 h-full'}`}>
         <div className="glass-panel h-full flex flex-col overflow-hidden">
           <div className="p-4 border-b border-white/20 bg-white/40 backdrop-blur-md sticky top-0 z-10 flex justify-between items-center">
             <h3 className="font-bold text-slate-800 flex items-center gap-2">
@@ -260,6 +404,7 @@ export default function ChatPage() {
           </div>
         </div>
       </div>
+
     </div>
   );
 }

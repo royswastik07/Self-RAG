@@ -13,24 +13,66 @@ client = AsyncGroq(api_key=settings.GROQ_API_KEY)
 SUMMARIZE_EVERY_N_TURNS = 3
 
 
-async def get_or_create_session(dataset_id: int, db: AsyncSession) -> Session:
-    """Get the existing session for a dataset or create a new one."""
+async def create_session(dataset_id: int, db: AsyncSession, title: str = "New Conversation") -> Session:
+    """Create a new chat session for a dataset."""
+    session = Session(
+        id=str(uuid.uuid4()),
+        dataset_id=dataset_id,
+        title=title,
+        rolling_summary=None,
+        entity_register="{}",
+        turn_count=0
+    )
+    db.add(session)
+    await db.commit()
+    await db.refresh(session)
+    return session
+
+
+async def get_or_create_session(dataset_id: int, db: AsyncSession, session_id: Optional[str] = None) -> Session:
+    """Get an existing session by ID, or get the most recent session for dataset, or create a new one."""
+    if session_id:
+        result = await db.execute(
+            select(Session).where(Session.id == session_id)
+        )
+        session = result.scalar_one_or_none()
+        if session:
+            return session
+
+    # Get most recent session for dataset
     result = await db.execute(
-        select(Session).where(Session.dataset_id == dataset_id)
+        select(Session)
+        .where(Session.dataset_id == dataset_id)
+        .order_by(Session.updated_at.desc())
+    )
+    session = result.scalars().first()
+    if not session:
+        session = await create_session(dataset_id, db)
+    return session
+
+
+async def get_sessions_for_dataset(dataset_id: int, db: AsyncSession):
+    """List all sessions for a dataset, ordered by most recently updated."""
+    result = await db.execute(
+        select(Session)
+        .where(Session.dataset_id == dataset_id)
+        .order_by(Session.updated_at.desc())
+    )
+    return result.scalars().all()
+
+
+async def delete_session(session_id: str, db: AsyncSession) -> bool:
+    """Delete a chat session and all its messages."""
+    result = await db.execute(
+        select(Session).where(Session.id == session_id)
     )
     session = result.scalar_one_or_none()
     if not session:
-        session = Session(
-            id=str(uuid.uuid4()),
-            dataset_id=dataset_id,
-            rolling_summary=None,
-            entity_register="{}",
-            turn_count=0
-        )
-        db.add(session)
-        await db.commit()
-        await db.refresh(session)
-    return session
+        return False
+    await db.delete(session)
+    await db.commit()
+    return True
+
 
 
 async def load_memory_context(session: Session, db: AsyncSession) -> str:
@@ -66,10 +108,16 @@ async def load_memory_context(session: Session, db: AsyncSession) -> str:
     return "\n".join(parts)
 
 
-async def save_message(session_id: str, user_query: str, final_answer: str, db: AsyncSession) -> ChatHistory:
-    """Persist a message pair to the database."""
+async def save_message(session: Session, user_query: str, final_answer: str, db: AsyncSession) -> ChatHistory:
+    """Persist a message pair to the database and update session title if default."""
+    if session.title == "New Conversation" and user_query:
+        clean_title = user_query.strip()
+        if len(clean_title) > 40:
+            clean_title = clean_title[:40] + "..."
+        session.title = clean_title
+
     chat = ChatHistory(
-        session_id=session_id,
+        session_id=session.id,
         user_query=user_query,
         final_answer=final_answer
     )
