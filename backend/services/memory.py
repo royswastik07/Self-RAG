@@ -74,6 +74,21 @@ async def delete_session(session_id: str, db: AsyncSession) -> bool:
     return True
 
 
+async def rename_session(session_id: str, new_title: str, db: AsyncSession) -> Optional[Session]:
+    """Rename a chat session."""
+    result = await db.execute(
+        select(Session).where(Session.id == session_id)
+    )
+    session = result.scalar_one_or_none()
+    if not session:
+        return None
+    session.title = new_title.strip()
+    await db.commit()
+    await db.refresh(session)
+    return session
+
+
+
 
 async def load_memory_context(session: Session, db: AsyncSession) -> str:
     """Load and format the memory context to inject into the LLM prompt."""

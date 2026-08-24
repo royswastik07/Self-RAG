@@ -11,7 +11,7 @@ from database.session import get_db
 from database.models import Dataset, Document, ChatHistory, ReflectionLog, ChunkMetadata, Session
 from schemas.schemas import (
     DatasetCreate, DatasetResponse, DocumentResponse, 
-    ChatRequest, ChatResponse, ChunkData, ReflectionData
+    ChatRequest, ChatResponse, ChunkData, ReflectionData, SessionUpdate
 )
 from services.ingestion import process_document
 from services.retrieval import retrieval_service
@@ -291,6 +291,20 @@ async def delete_session(session_id: str, db: AsyncSession = Depends(get_db)):
     if not deleted:
         raise HTTPException(status_code=404, detail="Session not found")
     return {"message": "Session deleted successfully"}
+
+
+@router.put("/sessions/{session_id}")
+async def rename_session(session_id: str, payload: SessionUpdate, db: AsyncSession = Depends(get_db)):
+    """Rename a chat session."""
+    session = await memory_service.rename_session(session_id, payload.title, db)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return {
+        "id": session.id,
+        "title": session.title,
+        "updated_at": session.updated_at
+    }
+
 
 
 @router.get("/sessions/{session_id}/messages")

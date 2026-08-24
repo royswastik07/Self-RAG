@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { chat, getDatasets, getDatasetSessions, createSession, deleteSession, getSessionMessages } from '../services/api';
-import { Send, Bot, BrainCircuit, FileText, CheckCircle2, AlertCircle, Plus, MessageSquare, Trash2, ChevronLeft, ChevronRight } from 'lucide-react';
+import { chat, getDatasets, getDatasetSessions, createSession, deleteSession, renameSession, getSessionMessages } from '../services/api';
+import { Send, Bot, BrainCircuit, FileText, CheckCircle2, AlertCircle, Plus, MessageSquare, Trash2, Pencil, Check, ChevronLeft, ChevronRight } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 
 export default function ChatPage() {
@@ -12,6 +12,8 @@ export default function ChatPage() {
   const [activeSessionId, setActiveSessionId] = useState<string | undefined>(undefined);
   const [selectedMessageIdx, setSelectedMessageIdx] = useState<number | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState('');
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
@@ -69,6 +71,15 @@ export default function ChatPage() {
       setActiveSessionId(newSess.id);
       setMessages([]);
       setSelectedMessageIdx(null);
+    }
+  });
+
+  // Rename session mutation
+  const renameSessionMutation = useMutation({
+    mutationFn: ({ id, title }: { id: string; title: string }) => renameSession(id, title),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['sessions', selectedDataset] });
+      setEditingSessionId(null);
     }
   });
 
@@ -145,9 +156,18 @@ export default function ChatPage() {
   };
 
   const handleSelectSession = async (sessId: string) => {
+    if (editingSessionId === sessId) return;
     setActiveSessionId(sessId);
     setSelectedMessageIdx(null);
     await loadSessionMessages(sessId);
+  };
+
+  const handleSaveRename = (sessId: string) => {
+    if (editingTitle.trim()) {
+      renameSessionMutation.mutate({ id: sessId, title: editingTitle.trim() });
+    } else {
+      setEditingSessionId(null);
+    }
   };
 
   const selectedAiMessage = selectedMessageIdx !== null ? messages[selectedMessageIdx] : null;
@@ -214,21 +234,59 @@ export default function ChatPage() {
                   >
                     <div className="flex items-center gap-2 truncate flex-1 min-w-0">
                       <MessageSquare className={`w-3.5 h-3.5 shrink-0 ${activeSessionId === sess.id ? 'text-emerald-600' : 'text-slate-400'}`} />
-                      <span className="truncate">{sess.title}</span>
+                      
+                      {editingSessionId === sess.id ? (
+                        <div className="flex items-center gap-1 flex-1 min-w-0" onClick={(e) => e.stopPropagation()}>
+                          <input
+                            type="text"
+                            value={editingTitle}
+                            onChange={(e) => setEditingTitle(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') handleSaveRename(sess.id);
+                              if (e.key === 'Escape') setEditingSessionId(null);
+                            }}
+                            autoFocus
+                            className="w-full bg-white border border-emerald-400 rounded px-1.5 py-0.5 text-xs text-slate-800 outline-none"
+                          />
+                          <button
+                            onClick={() => handleSaveRename(sess.id)}
+                            className="p-1 text-emerald-600 hover:bg-emerald-100 rounded"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="truncate">{sess.title}</span>
+                      )}
                     </div>
 
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (window.confirm(`Delete conversation "${sess.title}"?`)) {
-                          deleteSessionMutation.mutate(sess.id);
-                        }
-                      }}
-                      className="opacity-0 group-hover:opacity-100 p-1 text-slate-400 hover:text-red-500 rounded hover:bg-red-50 transition-all shrink-0"
-                      title="Delete chat"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    {editingSessionId !== sess.id && (
+                      <div className="opacity-0 group-hover:opacity-100 flex items-center gap-0.5 shrink-0 transition-opacity">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditingSessionId(sess.id);
+                            setEditingTitle(sess.title);
+                          }}
+                          className="p-1 text-slate-400 hover:text-emerald-600 rounded hover:bg-emerald-50"
+                          title="Rename chat"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (window.confirm(`Delete conversation "${sess.title}"?`)) {
+                              deleteSessionMutation.mutate(sess.id);
+                            }
+                          }}
+                          className="p-1 text-slate-400 hover:text-red-500 rounded hover:bg-red-50"
+                          title="Delete chat"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
                   </div>
                 ))
               )}

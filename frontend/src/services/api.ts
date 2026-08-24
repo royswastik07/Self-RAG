@@ -72,6 +72,11 @@ export const deleteSession = async (sessionId: string) => {
   return res.data;
 };
 
+export const renameSession = async (sessionId: string, title: string) => {
+  const res = await api.put(`/sessions/${sessionId}`, { title });
+  return res.data;
+};
+
 export const getSessionMessages = async (sessionId: string) => {
   const res = await api.get(`/sessions/${sessionId}/messages`);
   return res.data as { role: 'user' | 'assistant'; content: string; id: string }[];
