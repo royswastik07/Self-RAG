@@ -57,7 +57,15 @@ export default function ChatPage() {
     for (let i = 0; i < history.length; i += 2) {
       restored.push({ role: 'user', content: history[i].content });
       if (history[i + 1]) {
-        restored.push({ role: 'assistant', content: history[i + 1].content, sources: [], reflections: null });
+        const assistantMsg: any = history[i + 1];
+        const reflections = assistantMsg.reflections || null;
+        const lastRef = reflections && reflections.length > 0 ? reflections[reflections.length - 1] : null;
+        restored.push({
+          role: 'assistant',
+          content: assistantMsg.content,
+          sources: lastRef ? lastRef.retrieved_chunks : [],
+          reflections: reflections
+        });
       }
     }
     setMessages(restored);

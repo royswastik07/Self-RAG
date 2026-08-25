@@ -6,6 +6,7 @@ from typing import List
 from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
+from sqlalchemy.orm import selectinload
 
 from database.session import get_db
 from database.models import Dataset, Document, ChatHistory, ReflectionLog, ChunkMetadata, Session
@@ -309,19 +310,47 @@ async def rename_session(session_id: str, payload: SessionUpdate, db: AsyncSessi
 
 @router.get("/sessions/{session_id}/messages")
 async def get_session_messages(session_id: str, db: AsyncSession = Depends(get_db)):
-    """Load full chat history for a session (for rehydrating UI)."""
+    """Load full chat history for a session along with Self-RAG reflection logs."""
     result = await db.execute(
         select(ChatHistory)
+        .options(selectinload(ChatHistory.reflections))
         .where(ChatHistory.session_id == session_id)
         .order_by(ChatHistory.created_at.asc())
     )
     messages = result.scalars().all()
-    return [
-        item
-        for m in messages
-        for item in [
-            {"role": "user", "content": m.user_query, "id": str(m.id) + "_q"},
-            {"role": "assistant", "content": m.final_answer, "id": str(m.id) + "_a"}
-        ]
-    ]
+
+    output = []
+    for m in messages:
+        # User message
+        output.append({
+            "role": "user",
+            "content": m.user_query,
+            "id": str(m.id) + "_q"
+        })
+
+        # Parse reflection logs
+        parsed_reflections = []
+        for r in m.reflections:
+            chunks = json.loads(r.retrieved_chunks) if r.retrieved_chunks else []
+            parsed_reflections.append({
+                "iteration": r.iteration,
+                "retrieved_chunks": chunks,
+                "draft_answer": r.draft_answer,
+                "is_supported": r.is_supported,
+                "confidence": r.confidence,
+                "retrieve_again": r.retrieve_again,
+                "new_query": r.new_query,
+                "reason": r.reason
+            })
+
+        # Assistant message
+        output.append({
+            "role": "assistant",
+            "content": m.final_answer,
+            "id": str(m.id) + "_a",
+            "reflections": parsed_reflections if parsed_reflections else None
+        })
+
+    return output
+
 
