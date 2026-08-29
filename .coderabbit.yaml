@@ -1,0 +1,43 @@
+# CodeRabbit Configuration File
+# Documentation: https://docs.coderabbit.ai/guides/configure-coderabbit
+
+version: "2"
+language: "en-US"
+
+reviews:
+  profile: "assertive" # "chill" or "assertive" (for deeper code review)
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+
+  auto_review:
+    enabled: true
+    drafts: true
+    base_branches:
+      - "main"
+      - "master"
+      - "dev"
+
+  # Exclude auto-generated or lock files from consuming review context
+  path_filters:
+    - "!**/node_modules/**"
+    - "!**/package-lock.json"
+    - "!**/yarn.lock"
+    - "!**/pnpm-lock.yaml"
+    - "!**/*.min.js"
+    - "!**/dist/**"
+    - "!**/build/**"
+    - "!**/__pycache__/**"
+    - "!**/*.pyc"
+    - "!**/.git/**"
+
+  # Custom review guidelines for CodeRabbit AI
+  instructions: |
+    - Pay close attention to potential bugs, edge cases, and security vulnerabilities.
+    - Ensure clean error handling and type annotations in Python backend code.
+    - Verify modularity and proper state management in Frontend components.
+
+chat:
+  auto_reply: true
