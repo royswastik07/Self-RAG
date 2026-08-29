@@ -1,7 +1,5 @@
-# CodeRabbit Configuration File
-# Documentation: https://docs.coderabbit.ai/guides/configure-coderabbit
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 
-version: "2"
 language: "en-US"
 
 reviews:
