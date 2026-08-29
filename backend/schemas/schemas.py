@@ -48,3 +48,5 @@ class ChatResponse(BaseModel):
     sources: List[ChunkData]
     reflections: List[ReflectionData]
     chat_id: int
+class SessionUpdate(BaseModel):
+    title: str

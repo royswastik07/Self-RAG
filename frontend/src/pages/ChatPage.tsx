@@ -1,25 +1,127 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { useMutation, useQuery } from '@tanstack/react-query';
-import { chat, getDatasets } from '../services/api';
-import { Send, Bot, User, BrainCircuit, FileText, CheckCircle2, AlertCircle } from 'lucide-react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { chat, getDatasets, getDatasetSessions, createSession, deleteSession, renameSession, getSessionMessages } from '../services/api';
+import { Send, Bot, BrainCircuit, FileText, CheckCircle2, AlertCircle, Plus, MessageSquare, Trash2, Pencil, Check, ChevronLeft, ChevronRight, PanelLeft } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 
 export default function ChatPage() {
+  const queryClient = useQueryClient();
   const [messages, setMessages] = useState<any[]>([]);
   const [input, setInput] = useState('');
   const [selectedDataset, setSelectedDataset] = useState<number | undefined>(undefined);
+  const [activeSessionId, setActiveSessionId] = useState<string | undefined>(undefined);
   const [selectedMessageIdx, setSelectedMessageIdx] = useState<number | null>(null);
-  
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState('');
+
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
+  // Fetch Datasets
   const { data: datasets } = useQuery({ queryKey: ['datasets'], queryFn: getDatasets });
 
+  // Fetch Sessions for selected dataset
+  const { data: sessions, isLoading: sessionsLoading } = useQuery({
+    queryKey: ['sessions', selectedDataset],
+    queryFn: () => (selectedDataset ? getDatasetSessions(selectedDataset) : Promise.resolve([])),
+    enabled: !!selectedDataset,
+  });
+
+  // When dataset changes, auto-select the most recent session or create one
+  useEffect(() => {
+    if (!selectedDataset) {
+      setMessages([]);
+      setActiveSessionId(undefined);
+      return;
+    }
+
+    getDatasetSessions(selectedDataset).then(async (sessionList) => {
+      if (sessionList && sessionList.length > 0) {
+        const latest = sessionList[0];
+        setActiveSessionId(latest.id);
+        await loadSessionMessages(latest.id);
+      } else {
+        // Create initial session if none exist
+        const newSess = await createSession(selectedDataset);
+        queryClient.invalidateQueries({ queryKey: ['sessions', selectedDataset] });
+        setActiveSessionId(newSess.id);
+        setMessages([]);
+      }
+    });
+  }, [selectedDataset]);
+
+  // Helper to load session messages
+  const loadSessionMessages = async (sessionId: string) => {
+    const history = await getSessionMessages(sessionId);
+    const restored: any[] = [];
+    for (let i = 0; i < history.length; i += 2) {
+      restored.push({ role: 'user', content: history[i].content });
+      if (history[i + 1]) {
+        const assistantMsg: any = history[i + 1];
+        const reflections = assistantMsg.reflections || null;
+        const lastRef = reflections && reflections.length > 0 ? reflections[reflections.length - 1] : null;
+        restored.push({
+          role: 'assistant',
+          content: assistantMsg.content,
+          sources: lastRef ? lastRef.retrieved_chunks : [],
+          reflections: reflections
+        });
+      }
+    }
+    setMessages(restored);
+  };
+
+  // Create new session mutation
+  const newChatMutation = useMutation({
+    mutationFn: (datasetId: number) => createSession(datasetId),
+    onSuccess: (newSess) => {
+      queryClient.invalidateQueries({ queryKey: ['sessions', selectedDataset] });
+      setActiveSessionId(newSess.id);
+      setMessages([]);
+      setSelectedMessageIdx(null);
+    }
+  });
+
+  // Rename session mutation
+  const renameSessionMutation = useMutation({
+    mutationFn: ({ id, title }: { id: string; title: string }) => renameSession(id, title),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['sessions', selectedDataset] });
+      setEditingSessionId(null);
+    }
+  });
+
+  // Delete session mutation
+  const deleteSessionMutation = useMutation({
+    mutationFn: (sessionId: string) => deleteSession(sessionId),
+    onSuccess: (_, deletedId) => {
+      queryClient.invalidateQueries({ queryKey: ['sessions', selectedDataset] });
+      if (activeSessionId === deletedId) {
+        // If deleted active session, pick remaining or clear
+        const remaining = sessions?.filter(s => s.id !== deletedId);
+        if (remaining && remaining.length > 0) {
+          setActiveSessionId(remaining[0].id);
+          loadSessionMessages(remaining[0].id);
+        } else if (selectedDataset) {
+          newChatMutation.mutate(selectedDataset);
+        } else {
+          setActiveSessionId(undefined);
+          setMessages([]);
+        }
+      }
+    }
+  });
+
+  // Chat mutation
   const chatMutation = useMutation({
-    mutationFn: (query: string) => chat(query, selectedDataset, messages.length > 0 ? messages[0].session_id : undefined),
+    mutationFn: (query: string) => chat(query, selectedDataset, activeSessionId),
     onSuccess: (data) => {
+      setActiveSessionId(data.session_id);
+      // Refresh session list so updated title & turn count appear in sidebar
+      queryClient.invalidateQueries({ queryKey: ['sessions', selectedDataset] });
+      
       setMessages(prev => {
         const newMsgs = [...prev];
-        // Find the loading message and update it
         const lastMsg = newMsgs[newMsgs.length - 1];
         if (lastMsg.isLoading) {
           lastMsg.isLoading = false;
@@ -29,7 +131,7 @@ export default function ChatPage() {
         }
         return newMsgs;
       });
-      setSelectedMessageIdx(messages.length); // Select the newly updated AI message
+      setSelectedMessageIdx(messages.length);
     },
     onError: () => {
       setMessages(prev => {
@@ -50,7 +152,7 @@ export default function ChatPage() {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!input.trim()) return;
+    if (!input.trim() || !selectedDataset) return;
 
     setMessages(prev => [
       ...prev,
@@ -61,32 +163,199 @@ export default function ChatPage() {
     setInput('');
   };
 
+  const handleSelectSession = async (sessId: string) => {
+    if (editingSessionId === sessId) return;
+    setActiveSessionId(sessId);
+    setSelectedMessageIdx(null);
+    await loadSessionMessages(sessId);
+  };
+
+  const handleSaveRename = (sessId: string) => {
+    if (editingTitle.trim()) {
+      renameSessionMutation.mutate({ id: sessId, title: editingTitle.trim() });
+    } else {
+      setEditingSessionId(null);
+    }
+  };
+
   const selectedAiMessage = selectedMessageIdx !== null ? messages[selectedMessageIdx] : null;
 
   return (
-    <div className="flex h-full p-4 gap-4 relative">
-      {/* Main Chat Area */}
-      <div className="flex-1 flex flex-col gap-4 max-w-4xl mx-auto w-full">
+    <div className="flex h-full p-4 gap-4 relative overflow-hidden">
+      
+      {/* 1. Left Sidebar: Conversation History */}
+      <div className={`transition-all duration-300 flex flex-col shrink-0 ${sidebarOpen ? 'w-64' : 'w-14'}`}>
+        <div className="glass-panel h-full flex flex-col overflow-hidden">
+          
+          {/* Sidebar Top Controls */}
+          {sidebarOpen ? (
+            <div className="p-3 border-b border-white/20 flex justify-between items-center gap-2 bg-white/40 backdrop-blur-md">
+              <button
+                onClick={() => selectedDataset && newChatMutation.mutate(selectedDataset)}
+                disabled={!selectedDataset || newChatMutation.isPending}
+                className="flex-1 bg-slate-900 text-white text-xs font-semibold py-2 px-3 rounded-lg flex items-center justify-center gap-2 hover:bg-slate-800 disabled:opacity-50 transition-all shadow-sm"
+              >
+                <Plus className="w-4 h-4" />
+                New Chat
+              </button>
+
+              <button
+                onClick={() => setSidebarOpen(false)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-md transition-colors shrink-0"
+                title="Collapse sidebar"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+            </div>
+          ) : (
+            <div className="p-2 border-b border-white/20 flex flex-col items-center gap-2 bg-white/40 backdrop-blur-md">
+              <button
+                onClick={() => setSidebarOpen(true)}
+                className="p-2 text-slate-600 hover:text-slate-900 hover:bg-white/60 rounded-lg transition-colors"
+                title="Expand sidebar"
+              >
+                <PanelLeft className="w-5 h-5" />
+              </button>
+              <button
+                onClick={() => selectedDataset && newChatMutation.mutate(selectedDataset)}
+                disabled={!selectedDataset}
+                title="New Chat"
+                className="bg-slate-900 text-white p-2 rounded-lg flex items-center justify-center hover:bg-slate-800 disabled:opacity-50"
+              >
+                <Plus className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {/* Session List */}
+          {sidebarOpen && (
+            <div className="flex-1 overflow-y-auto custom-scrollbar p-2 space-y-1">
+              {!selectedDataset ? (
+                <div className="text-center p-4 text-xs text-slate-400">
+                  Select a dataset to view chat history
+                </div>
+              ) : sessionsLoading ? (
+                <div className="text-center p-4 text-xs text-slate-400">Loading history...</div>
+              ) : sessions?.length === 0 ? (
+                <div className="text-center p-4 text-xs text-slate-400">No past conversations</div>
+              ) : (
+                sessions?.map((sess) => (
+                  <div
+                    key={sess.id}
+                    onClick={() => handleSelectSession(sess.id)}
+                    className={`group relative p-2.5 rounded-lg text-xs cursor-pointer transition-all flex items-center justify-between gap-2 border ${
+                      activeSessionId === sess.id
+                        ? 'bg-emerald-50/80 border-emerald-300 text-emerald-950 font-semibold shadow-sm'
+                        : 'border-transparent text-slate-600 hover:bg-white/60 hover:text-slate-900'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 truncate flex-1 min-w-0">
+                      <MessageSquare className={`w-3.5 h-3.5 shrink-0 ${activeSessionId === sess.id ? 'text-emerald-600' : 'text-slate-400'}`} />
+                      
+                      {editingSessionId === sess.id ? (
+                        <div className="flex items-center gap-1 flex-1 min-w-0" onClick={(e) => e.stopPropagation()}>
+                          <input
+                            type="text"
+                            value={editingTitle}
+                            onChange={(e) => setEditingTitle(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') handleSaveRename(sess.id);
+                              if (e.key === 'Escape') setEditingSessionId(null);
+                            }}
+                            autoFocus
+                            className="w-full bg-white border border-emerald-400 rounded px-1.5 py-0.5 text-xs text-slate-800 outline-none"
+                          />
+                          <button
+                            onClick={() => handleSaveRename(sess.id)}
+                            className="p-1 text-emerald-600 hover:bg-emerald-100 rounded"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="truncate">{sess.title}</span>
+                      )}
+                    </div>
+
+                    {editingSessionId !== sess.id && (
+                      <div className="opacity-0 group-hover:opacity-100 flex items-center gap-0.5 shrink-0 transition-opacity">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditingSessionId(sess.id);
+                            setEditingTitle(sess.title);
+                          }}
+                          className="p-1 text-slate-400 hover:text-emerald-600 rounded hover:bg-emerald-50"
+                          title="Rename chat"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (window.confirm(`Delete conversation "${sess.title}"?`)) {
+                              deleteSessionMutation.mutate(sess.id);
+                            }
+                          }}
+                          className="p-1 text-slate-400 hover:text-red-500 rounded hover:bg-red-50"
+                          title="Delete chat"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+        </div>
+      </div>
+
+      {/* 2. Main Chat Area */}
+      <div className="flex-1 flex flex-col gap-4 max-w-4xl mx-auto w-full min-w-0">
+        
+        {/* Header Bar */}
         <div className="glass-panel p-4 flex justify-between items-center z-10 shrink-0">
-          <h2 className="text-xl font-bold text-slate-800">Chat</h2>
+          <div className="flex items-center gap-3">
+            {!sidebarOpen && (
+              <button
+                onClick={() => setSidebarOpen(true)}
+                className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-white/60 rounded-lg transition-colors flex items-center gap-1.5 text-xs font-medium border border-slate-200 shadow-sm"
+                title="Open conversation history"
+              >
+                <PanelLeft className="w-4 h-4 text-emerald-600" />
+                <span>History</span>
+              </button>
+            )}
+            <h2 className="text-xl font-bold text-slate-800">Chat</h2>
+            {activeSessionId && (
+              <span className="text-xs text-slate-500 font-medium bg-slate-100 px-2.5 py-1 rounded-full border border-slate-200 truncate max-w-[200px]">
+                {sessions?.find(s => s.id === activeSessionId)?.title || "Active Session"}
+              </span>
+            )}
+          </div>
+
           <select 
             className="bg-white/50 border border-slate-200 rounded-lg px-3 py-1.5 text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
             value={selectedDataset || ''}
             onChange={(e) => setSelectedDataset(e.target.value ? Number(e.target.value) : undefined)}
           >
-            <option value="">All Datasets</option>
+            <option value="">Select a Dataset</option>
             {datasets?.map((ds: any) => (
               <option key={ds.id} value={ds.id}>{ds.name}</option>
             ))}
           </select>
         </div>
 
+        {/* Message Container */}
         <div className="glass-panel flex-1 flex flex-col overflow-hidden relative">
           <div className="flex-1 overflow-y-auto p-6 space-y-6 custom-scrollbar">
             {messages.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-slate-400 gap-4">
                 <Bot className="w-16 h-16 opacity-20" />
-                <p>Ask a question based on your documents...</p>
+                <p>{selectedDataset ? 'Ask a question based on your documents...' : 'Select a dataset from the dropdown to start'}</p>
               </div>
             ) : (
               messages.map((msg, idx) => (
@@ -136,19 +405,20 @@ export default function ChatPage() {
             <div ref={messagesEndRef} />
           </div>
 
+          {/* Form Input */}
           <div className="p-4 bg-white/40 border-t border-white/20 backdrop-blur-md">
             <form onSubmit={handleSubmit} className="flex gap-2">
               <input
                 type="text"
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                placeholder="Ask about your documents..."
-                disabled={chatMutation.isPending}
+                placeholder={selectedDataset ? "Ask about your documents..." : "Select a dataset first..."}
+                disabled={chatMutation.isPending || !selectedDataset}
                 className="flex-1 rounded-xl border border-slate-200 bg-white/80 px-4 py-3 outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all shadow-inner disabled:opacity-50"
               />
               <button 
                 type="submit" 
-                disabled={chatMutation.isPending || !input.trim()}
+                disabled={chatMutation.isPending || !input.trim() || !selectedDataset}
                 className="bg-slate-900 text-white p-3 rounded-xl hover:bg-slate-800 transition-all shadow-md disabled:opacity-50 flex items-center justify-center w-12"
               >
                 <Send className="w-5 h-5" />
@@ -158,8 +428,8 @@ export default function ChatPage() {
         </div>
       </div>
 
-      {/* Side Panel: Reflection & Sources */}
-      <div className={`w-96 shrink-0 transition-all duration-300 ${selectedAiMessage ? 'opacity-100 translate-x-0' : 'opacity-0 translate-x-8 pointer-events-none absolute right-4 h-full'}`}>
+      {/* 3. Right Side Panel: Reflection & Sources */}
+      <div className={`w-80 shrink-0 transition-all duration-300 ${selectedAiMessage ? 'opacity-100 translate-x-0' : 'opacity-0 translate-x-8 pointer-events-none absolute right-4 h-full'}`}>
         <div className="glass-panel h-full flex flex-col overflow-hidden">
           <div className="p-4 border-b border-white/20 bg-white/40 backdrop-blur-md sticky top-0 z-10 flex justify-between items-center">
             <h3 className="font-bold text-slate-800 flex items-center gap-2">
@@ -219,6 +489,7 @@ export default function ChatPage() {
           </div>
         </div>
       </div>
+
     </div>
   );
 }

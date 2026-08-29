@@ -6,18 +6,21 @@ from typing import List
 from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
+from sqlalchemy.orm import selectinload
 
 from database.session import get_db
-from database.models import Dataset, Document, ChatHistory, ReflectionLog, ChunkMetadata
+from database.models import Dataset, Document, ChatHistory, ReflectionLog, ChunkMetadata, Session
 from schemas.schemas import (
     DatasetCreate, DatasetResponse, DocumentResponse, 
-    ChatRequest, ChatResponse, ChunkData, ReflectionData
+    ChatRequest, ChatResponse, ChunkData, ReflectionData, SessionUpdate
 )
 from services.ingestion import process_document
 from services.retrieval import retrieval_service
 from services.generation import generation_service
 from services.reflection import reflection_service
 from services.vector_store import vector_store
+from services import memory as memory_service
+from services.observability import get_observability_data
 from core.config import settings
 
 router = APIRouter()
@@ -85,6 +88,11 @@ async def delete_dataset(dataset_id: int, db: AsyncSession = Depends(get_db)):
     
     return {"message": "Dataset deleted successfully"}
 
+@router.get("/observability")
+async def observability(db: AsyncSession = Depends(get_db)):
+    """Full telemetry stats, Precision, Recall, F1 score, query traces, and memory status."""
+    return await get_observability_data(db)
+
 @router.get("/stats")
 async def get_stats(db: AsyncSession = Depends(get_db)):
     total_datasets = await db.scalar(select(func.count()).select_from(Dataset))
@@ -149,7 +157,11 @@ async def upload_document(
 
 @router.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
-    session_id = request.session_id or str(uuid.uuid4())
+    # Load or create session (uses requested session_id if provided)
+    session = await memory_service.get_or_create_session(request.dataset_id, db, session_id=request.session_id)
+    
+    # Load memory context (summary + entities + recent messages)
+    memory_context = await memory_service.load_memory_context(session, db)
     
     current_query = request.query
     reflections = []
@@ -171,8 +183,8 @@ async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
         
         context_text = "\n\n".join([f"Source: {c['file_name']}\n{c['content']}" for c in retrieved_chunks])
         
-        # 2. Generate Draft Answer
-        draft_answer = await generation_service.generate_answer(current_query, context_text)
+        # 2. Generate Draft Answer (with memory context)
+        draft_answer = await generation_service.generate_answer(current_query, context_text, memory_context)
         
         # 3. Reflection
         reflection_result = await reflection_service.evaluate_and_reflect(
@@ -207,11 +219,19 @@ async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
     if not reflections[-1].is_supported and reflections[-1].confidence < 0.5:
         final_answer = "I could not find sufficient evidence in the uploaded documents."
 
-    # Save to DB
-    chat_hist = ChatHistory(session_id=session_id, user_query=request.query, final_answer=final_answer)
-    db.add(chat_hist)
-    await db.commit()
-    await db.refresh(chat_hist)
+    # Save message + update memory (triggers summarizer every N turns)
+    await memory_service.save_message(session, request.query, final_answer, db)
+    await memory_service.update_memory(session, db)
+    
+    # Save reflections to DB
+    # Fetch the latest chat record we just saved
+    latest_chat_result = await db.execute(
+        select(ChatHistory)
+        .where(ChatHistory.session_id == session.id)
+        .order_by(ChatHistory.created_at.desc())
+        .limit(1)
+    )
+    chat_hist = latest_chat_result.scalar_one()
     
     # Save reflections to DB
     reflection_logs = []
@@ -232,9 +252,111 @@ async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
     db.add_all(reflection_logs)
     await db.commit()
     return ChatResponse(
-        session_id=session_id,
+        session_id=session.id,
         answer=final_answer,
         sources=reflections[-1].retrieved_chunks,
         reflections=reflections,
         chat_id=chat_hist.id
     )
+
+
+@router.get("/datasets/{dataset_id}/sessions")
+async def get_dataset_sessions(dataset_id: int, db: AsyncSession = Depends(get_db)):
+    """List all chat sessions for a dataset."""
+    sessions = await memory_service.get_sessions_for_dataset(dataset_id, db)
+    return [
+        {
+            "id": s.id,
+            "dataset_id": s.dataset_id,
+            "title": s.title or "New Conversation",
+            "turn_count": s.turn_count or 0,
+            "created_at": s.created_at,
+            "updated_at": s.updated_at
+        }
+        for s in sessions
+    ]
+
+
+@router.post("/datasets/{dataset_id}/sessions")
+async def create_dataset_session(dataset_id: int, db: AsyncSession = Depends(get_db)):
+    """Create a new chat session for a dataset."""
+    session = await memory_service.create_session(dataset_id, db)
+    return {
+        "id": session.id,
+        "dataset_id": session.dataset_id,
+        "title": session.title,
+        "turn_count": session.turn_count,
+        "created_at": session.created_at,
+        "updated_at": session.updated_at
+    }
+
+
+@router.delete("/sessions/{session_id}")
+async def delete_session(session_id: str, db: AsyncSession = Depends(get_db)):
+    """Delete a chat session and all its messages."""
+    deleted = await memory_service.delete_session(session_id, db)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return {"message": "Session deleted successfully"}
+
+
+@router.put("/sessions/{session_id}")
+async def rename_session(session_id: str, payload: SessionUpdate, db: AsyncSession = Depends(get_db)):
+    """Rename a chat session."""
+    session = await memory_service.rename_session(session_id, payload.title, db)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return {
+        "id": session.id,
+        "title": session.title,
+        "updated_at": session.updated_at
+    }
+
+
+
+@router.get("/sessions/{session_id}/messages")
+async def get_session_messages(session_id: str, db: AsyncSession = Depends(get_db)):
+    """Load full chat history for a session along with Self-RAG reflection logs."""
+    result = await db.execute(
+        select(ChatHistory)
+        .options(selectinload(ChatHistory.reflections))
+        .where(ChatHistory.session_id == session_id)
+        .order_by(ChatHistory.created_at.asc())
+    )
+    messages = result.scalars().all()
+
+    output = []
+    for m in messages:
+        # User message
+        output.append({
+            "role": "user",
+            "content": m.user_query,
+            "id": str(m.id) + "_q"
+        })
+
+        # Parse reflection logs
+        parsed_reflections = []
+        for r in m.reflections:
+            chunks = json.loads(r.retrieved_chunks) if r.retrieved_chunks else []
+            parsed_reflections.append({
+                "iteration": r.iteration,
+                "retrieved_chunks": chunks,
+                "draft_answer": r.draft_answer,
+                "is_supported": r.is_supported,
+                "confidence": r.confidence,
+                "retrieve_again": r.retrieve_again,
+                "new_query": r.new_query,
+                "reason": r.reason
+            })
+
+        # Assistant message
+        output.append({
+            "role": "assistant",
+            "content": m.final_answer,
+            "id": str(m.id) + "_a",
+            "reflections": parsed_reflections if parsed_reflections else None
+        })
+
+    return output
+
+
