@@ -4,6 +4,7 @@ import { Database, MessageSquare, Settings, Activity, Eye } from 'lucide-react';
 import DatasetsPage from './pages/DatasetsPage';
 import ChatPage from './pages/ChatPage';
 import ObservabilityPage from './pages/ObservabilityPage';
+import DashboardPage from './pages/DashboardPage';
 
 function Sidebar() {
   const location = useLocation();
@@ -57,7 +58,7 @@ export default function App() {
           <div className="absolute inset-0 bg-gradient-to-br from-emerald-50/50 via-transparent to-cyan-50/50 pointer-events-none" />
           <div className="relative z-10 h-full">
             <Routes>
-              <Route path="/" element={<ObservabilityPage />} />
+              <Route path="/" element={<DashboardPage />} />
               <Route path="/observability" element={<ObservabilityPage />} />
               <Route path="/datasets" element={<DatasetsPage />} />
               <Route path="/chat" element={<ChatPage />} />
