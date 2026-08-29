@@ -20,6 +20,7 @@ from services.generation import generation_service
 from services.reflection import reflection_service
 from services.vector_store import vector_store
 from services import memory as memory_service
+from services.observability import get_observability_data
 from core.config import settings
 
 router = APIRouter()
@@ -86,6 +87,11 @@ async def delete_dataset(dataset_id: int, db: AsyncSession = Depends(get_db)):
     await db.commit()
     
     return {"message": "Dataset deleted successfully"}
+
+@router.get("/observability")
+async def observability(db: AsyncSession = Depends(get_db)):
+    """Full telemetry stats, Precision, Recall, F1 score, query traces, and memory status."""
+    return await get_observability_data(db)
 
 @router.get("/stats")
 async def get_stats(db: AsyncSession = Depends(get_db)):

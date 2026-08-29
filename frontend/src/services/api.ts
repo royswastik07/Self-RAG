@@ -81,3 +81,8 @@ export const getSessionMessages = async (sessionId: string) => {
   const res = await api.get(`/sessions/${sessionId}/messages`);
   return res.data as { role: 'user' | 'assistant'; content: string; id: string }[];
 };
+
+export const getObservabilityData = async () => {
+  const res = await api.get('/observability');
+  return res.data;
+};
