@@ -1,12 +1,32 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { chat, getDatasets, getDatasetSessions, createSession, deleteSession, renameSession, getSessionMessages } from '../services/api';
-import { Send, Bot, BrainCircuit, FileText, CheckCircle2, AlertCircle, Plus, MessageSquare, Trash2, Pencil, Check, ChevronLeft, ChevronRight, PanelLeft } from 'lucide-react';
+import {
+  chat,
+  getDatasets,
+  getDatasetSessions,
+  createSession,
+  deleteSession,
+  renameSession,
+  getSessionMessages,
+  type ChunkData,
+  type DatasetSummary,
+  type ReflectionData,
+  type SessionMessage,
+} from '../services/api';
+import { Send, Bot, BrainCircuit, FileText, CheckCircle2, AlertCircle, Plus, MessageSquare, Trash2, Pencil, Check, ChevronLeft, PanelLeft } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+
+interface ChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+  isLoading?: boolean;
+  sources?: ChunkData[];
+  reflections?: ReflectionData[] | null;
+}
 
 export default function ChatPage() {
   const queryClient = useQueryClient();
-  const [messages, setMessages] = useState<any[]>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [selectedDataset, setSelectedDataset] = useState<number | undefined>(undefined);
   const [activeSessionId, setActiveSessionId] = useState<string | undefined>(undefined);
@@ -16,6 +36,7 @@ export default function ChatPage() {
   const [editingTitle, setEditingTitle] = useState('');
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const initializedDatasetRef = useRef<number | undefined>(undefined);
 
   // Fetch Datasets
   const { data: datasets } = useQuery({ queryKey: ['datasets'], queryFn: getDatasets });
@@ -27,49 +48,79 @@ export default function ChatPage() {
     enabled: !!selectedDataset,
   });
 
-  // When dataset changes, auto-select the most recent session or create one
-  useEffect(() => {
-    if (!selectedDataset) {
-      setMessages([]);
-      setActiveSessionId(undefined);
-      return;
-    }
-
-    getDatasetSessions(selectedDataset).then(async (sessionList) => {
-      if (sessionList && sessionList.length > 0) {
-        const latest = sessionList[0];
-        setActiveSessionId(latest.id);
-        await loadSessionMessages(latest.id);
+  // Helper to convert SessionMessage[] into ChatMessage[] paired by role
+  const mapSessionMessages = (history: SessionMessage[]): ChatMessage[] => {
+    const restored: ChatMessage[] = [];
+    for (const msg of history) {
+      if (msg.role === 'user') {
+        restored.push({ role: 'user', content: msg.content });
       } else {
-        // Create initial session if none exist
-        const newSess = await createSession(selectedDataset);
-        queryClient.invalidateQueries({ queryKey: ['sessions', selectedDataset] });
-        setActiveSessionId(newSess.id);
-        setMessages([]);
-      }
-    });
-  }, [selectedDataset]);
-
-  // Helper to load session messages
-  const loadSessionMessages = async (sessionId: string) => {
-    const history = await getSessionMessages(sessionId);
-    const restored: any[] = [];
-    for (let i = 0; i < history.length; i += 2) {
-      restored.push({ role: 'user', content: history[i].content });
-      if (history[i + 1]) {
-        const assistantMsg: any = history[i + 1];
-        const reflections = assistantMsg.reflections || null;
-        const lastRef = reflections && reflections.length > 0 ? reflections[reflections.length - 1] : null;
+        const reflections = msg.reflections && msg.reflections.length > 0 ? msg.reflections : null;
+        const lastRef = reflections ? reflections[reflections.length - 1] : null;
         restored.push({
           role: 'assistant',
-          content: assistantMsg.content,
+          content: msg.content,
           sources: lastRef ? lastRef.retrieved_chunks : [],
-          reflections: reflections
+          reflections,
         });
       }
     }
-    setMessages(restored);
+    return restored;
   };
+
+  // Helper to load session messages
+  const loadSessionMessages = async (sessionId: string, isStale?: () => boolean) => {
+    const history = await getSessionMessages(sessionId);
+    if (isStale?.()) return;
+    setMessages(mapSessionMessages(history));
+  };
+
+  // When dataset changes, reuse cached sessions query to select latest or create one
+  useEffect(() => {
+    if (!selectedDataset) {
+      initializedDatasetRef.current = undefined;
+      setMessages([]);
+      setActiveSessionId(undefined);
+      setSelectedMessageIdx(null);
+      return;
+    }
+
+    if (sessionsLoading || sessions === undefined) {
+      return;
+    }
+
+    if (initializedDatasetRef.current === selectedDataset) {
+      return;
+    }
+
+    let cancelled = false;
+    initializedDatasetRef.current = selectedDataset;
+    const targetDataset = selectedDataset;
+    const isStale = () => cancelled;
+
+    const initSession = async () => {
+      if (sessions.length > 0) {
+        const latest = sessions[0];
+        if (isStale()) return;
+        setActiveSessionId(latest.id);
+        setSelectedMessageIdx(null);
+        await loadSessionMessages(latest.id, isStale);
+      } else {
+        const newSess = await createSession(targetDataset);
+        if (isStale()) return;
+        queryClient.invalidateQueries({ queryKey: ['sessions', targetDataset] });
+        setActiveSessionId(newSess.id);
+        setSelectedMessageIdx(null);
+        setMessages([]);
+      }
+    };
+
+    initSession();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedDataset, sessions, sessionsLoading, queryClient]);
 
   // Create new session mutation
   const newChatMutation = useMutation({
@@ -123,15 +174,18 @@ export default function ChatPage() {
       setMessages(prev => {
         const newMsgs = [...prev];
         const lastMsg = newMsgs[newMsgs.length - 1];
-        if (lastMsg.isLoading) {
-          lastMsg.isLoading = false;
-          lastMsg.content = data.answer;
-          lastMsg.sources = data.sources;
-          lastMsg.reflections = data.reflections;
+        if (lastMsg?.isLoading) {
+          newMsgs[newMsgs.length - 1] = {
+            ...lastMsg,
+            isLoading: false,
+            content: data.answer,
+            sources: data.sources,
+            reflections: data.reflections,
+          };
         }
+        setSelectedMessageIdx(newMsgs.length - 1);
         return newMsgs;
       });
-      setSelectedMessageIdx(messages.length);
     },
     onError: () => {
       setMessages(prev => {
@@ -317,33 +371,33 @@ export default function ChatPage() {
       <div className="flex-1 flex flex-col gap-4 max-w-4xl mx-auto w-full min-w-0">
         
         {/* Header Bar */}
-        <div className="glass-panel p-4 flex justify-between items-center z-10 shrink-0">
-          <div className="flex items-center gap-3">
+        <div className="glass-panel p-4 flex justify-between items-center gap-3 z-10 shrink-0 min-w-0 overflow-hidden">
+          <div className="flex items-center gap-3 min-w-0 flex-1">
             {!sidebarOpen && (
               <button
                 onClick={() => setSidebarOpen(true)}
-                className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-white/60 rounded-lg transition-colors flex items-center gap-1.5 text-xs font-medium border border-slate-200 shadow-sm"
+                className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-white/60 rounded-lg transition-colors flex items-center gap-1.5 text-xs font-medium border border-slate-200 shadow-sm shrink-0"
                 title="Open conversation history"
               >
                 <PanelLeft className="w-4 h-4 text-emerald-600" />
                 <span>History</span>
               </button>
             )}
-            <h2 className="text-xl font-bold text-slate-800">Chat</h2>
+            <h2 className="text-xl font-bold text-slate-800 shrink-0">Chat</h2>
             {activeSessionId && (
-              <span className="text-xs text-slate-500 font-medium bg-slate-100 px-2.5 py-1 rounded-full border border-slate-200 truncate max-w-[200px]">
+              <span className="text-xs text-slate-500 font-medium bg-slate-100 px-2.5 py-1 rounded-full border border-slate-200 truncate min-w-0">
                 {sessions?.find(s => s.id === activeSessionId)?.title || "Active Session"}
               </span>
             )}
           </div>
 
           <select 
-            className="bg-white/50 border border-slate-200 rounded-lg px-3 py-1.5 text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
+            className="bg-white/50 border border-slate-200 rounded-lg px-3 py-1.5 text-sm outline-none focus:ring-2 focus:ring-emerald-500/20 shrink-0 max-w-[180px]"
             value={selectedDataset || ''}
             onChange={(e) => setSelectedDataset(e.target.value ? Number(e.target.value) : undefined)}
           >
             <option value="">Select a Dataset</option>
-            {datasets?.map((ds: any) => (
+            {datasets?.map((ds: DatasetSummary) => (
               <option key={ds.id} value={ds.id}>{ds.name}</option>
             ))}
           </select>
@@ -429,18 +483,18 @@ export default function ChatPage() {
       </div>
 
       {/* 3. Right Side Panel: Reflection & Sources */}
-      <div className={`w-80 shrink-0 transition-all duration-300 ${selectedAiMessage ? 'opacity-100 translate-x-0' : 'opacity-0 translate-x-8 pointer-events-none absolute right-4 h-full'}`}>
-        <div className="glass-panel h-full flex flex-col overflow-hidden">
-          <div className="p-4 border-b border-white/20 bg-white/40 backdrop-blur-md sticky top-0 z-10 flex justify-between items-center">
+      <div className={`w-80 max-w-[calc(100%-2rem)] shrink-0 transition-all duration-300 ${selectedAiMessage ? 'opacity-100 translate-x-0 absolute right-4 top-4 bottom-4 z-30 shadow-2xl xl:static xl:top-auto xl:bottom-auto xl:right-auto xl:z-auto xl:shadow-none xl:h-full rounded-2xl' : 'opacity-0 translate-x-8 pointer-events-none absolute right-4 top-4 bottom-4'}`}>
+        <div className="bg-white border border-slate-200 shadow-xl rounded-2xl xl:bg-white/70 xl:backdrop-blur-md xl:border-white/20 h-full flex flex-col overflow-hidden">
+          <div className="p-4 border-b border-slate-200/60 bg-white sticky top-0 z-10 flex justify-between items-center shrink-0">
             <h3 className="font-bold text-slate-800 flex items-center gap-2">
               <BrainCircuit className="w-5 h-5 text-emerald-500" />
               Self-RAG Logs
             </h3>
-            <button onClick={() => setSelectedMessageIdx(null)} className="text-slate-400 hover:text-slate-600">×</button>
+            <button onClick={() => setSelectedMessageIdx(null)} aria-label="Close Self-RAG logs" className="text-slate-400 hover:text-slate-600 p-1 rounded hover:bg-slate-100">×</button>
           </div>
           
           <div className="flex-1 overflow-y-auto p-4 custom-scrollbar space-y-6">
-            {selectedAiMessage?.reflections?.map((ref: any, i: number) => (
+            {selectedAiMessage?.reflections?.map((ref: ReflectionData, i: number) => (
               <div key={i} className="space-y-3">
                 <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-400">
                   <div className="h-px flex-1 bg-slate-200" />
@@ -474,11 +528,13 @@ export default function ChatPage() {
                   <span className="text-xs font-semibold text-slate-500 uppercase flex items-center gap-1">
                     <FileText className="w-3.5 h-3.5" /> Retrieved Chunks ({ref.retrieved_chunks.length})
                   </span>
-                  {ref.retrieved_chunks.map((chunk: any, j: number) => (
+                  {ref.retrieved_chunks.map((chunk: ChunkData, j: number) => (
                     <div key={j} className="bg-white/60 border border-slate-100 rounded-lg p-3 shadow-sm hover:shadow-md transition-shadow">
                       <div className="flex justify-between items-start mb-1 gap-2">
                         <span className="text-xs font-bold text-slate-700 truncate">{chunk.file_name}</span>
-                        <span className="text-[10px] bg-slate-100 text-slate-500 px-1.5 py-0.5 rounded whitespace-nowrap">Score: {chunk.confidence_score.toFixed(3)}</span>
+                        <span className="text-[10px] bg-slate-100 text-slate-500 px-1.5 py-0.5 rounded whitespace-nowrap">
+                          Score: {typeof chunk.confidence_score === 'number' ? chunk.confidence_score.toFixed(3) : 'N/A'}
+                        </span>
                       </div>
                       <p className="text-xs text-slate-500 line-clamp-3 leading-relaxed">{chunk.content}</p>
                     </div>

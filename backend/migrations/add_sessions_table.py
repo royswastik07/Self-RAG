@@ -31,7 +31,12 @@ async def migrate():
         """)
 
         print("Clearing orphaned session_ids in chat_history...")
-        await conn.execute("UPDATE chat_history SET session_id = NULL;")
+        await conn.execute("""
+            UPDATE chat_history
+            SET session_id = NULL
+            WHERE session_id IS NOT NULL
+              AND session_id NOT IN (SELECT id FROM sessions);
+        """)
 
         # Add FK only if it doesn't exist yet
         fk_exists = await conn.fetchval("""

@@ -32,10 +32,15 @@ reviews:
     - "!**/.git/**"
 
   # Custom review guidelines for CodeRabbit AI
-  instructions: |
-    - Pay close attention to potential bugs, edge cases, and security vulnerabilities.
-    - Ensure clean error handling and type annotations in Python backend code.
-    - Verify modularity and proper state management in Frontend components.
+  path_instructions:
+    - path: "backend/**/*.py"
+      instructions: |
+        - Pay close attention to potential bugs, edge cases, and security vulnerabilities.
+        - Ensure clean error handling and type annotations in Python backend code.
+    - path: "frontend/**/*.{ts,tsx}"
+      instructions: |
+        - Pay close attention to potential bugs, edge cases, and security vulnerabilities.
+        - Verify modularity and proper state management in Frontend components.
 
 chat:
   auto_reply: true

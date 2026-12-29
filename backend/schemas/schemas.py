@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import List, Optional, Any
 from datetime import datetime
 
@@ -50,3 +50,11 @@ class ChatResponse(BaseModel):
     chat_id: int
 class SessionUpdate(BaseModel):
     title: str
+
+    @field_validator("title")
+    @classmethod
+    def validate_title_not_blank(cls, v: str) -> str:
+        stripped = v.strip()
+        if not stripped:
+            raise ValueError("Session title cannot be empty")
+        return stripped

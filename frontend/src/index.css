@@ -7,8 +7,10 @@
   }
 }
 
-.glass-panel {
-  @apply bg-white/70 backdrop-blur-md border border-white/20 shadow-xl rounded-2xl;
+@layer components {
+  .glass-panel {
+    @apply bg-white/70 backdrop-blur-md border border-white/20 shadow-xl rounded-2xl;
+  }
 }
 
 .custom-scrollbar::-webkit-scrollbar {

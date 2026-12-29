@@ -1,30 +1,57 @@
-import React, { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { getObservabilityData } from '../services/api';
-import { 
-  Activity, Target, CheckCircle2, AlertCircle, RefreshCw, Search, 
-  BrainCircuit, Database, FileText, Layers, Zap, Eye, ChevronRight, X, Sparkles, BookOpen
+import {
+  getObservabilityData,
+  type ChunkData,
+  type DatasetStat,
+  type MemorySession,
+  type QueryRewrite,
+  type QueryTrace,
+  type ReflectionData,
+} from '../services/api';
+import {
+  Activity, Target, CheckCircle2, AlertCircle, RefreshCw, Search,
+  BrainCircuit, Database, FileText, Zap, Eye, ChevronRight, X, BookOpen
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 
 export default function ObservabilityPage() {
   const [searchTerm, setSearchTerm] = useState('');
-  const [selectedTrace, setSelectedTrace] = useState<any | null>(null);
+  const [selectedTrace, setSelectedTrace] = useState<QueryTrace | null>(null);
   const [activeTab, setActiveTab] = useState<'traces' | 'datasets' | 'rewrites' | 'memory'>('traces');
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
 
-  const { data, isLoading, refetch, isRefetching } = useQuery({
+  const { data, isLoading, isError, refetch, isRefetching } = useQuery({
     queryKey: ['observability'],
     queryFn: getObservabilityData,
     refetchInterval: 10000, // Auto-refresh every 10s
   });
 
-  const kpis = data?.kpis || {};
-  const traces = data?.traces || [];
-  const datasetStats = data?.datasetStats || [];
-  const queryRewrites = data?.queryRewrites || [];
-  const memorySessions = data?.memorySessions || [];
+  useEffect(() => {
+    if (!selectedTrace) return;
+    closeButtonRef.current?.focus();
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSelectedTrace(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [selectedTrace]);
 
-  const filteredTraces = traces.filter((t: any) =>
+  const kpis = data?.kpis;
+  const traces = data?.traces ?? [];
+  const datasetStats = data?.datasetStats ?? [];
+  const queryRewrites = data?.queryRewrites ?? [];
+  const memorySessions = data?.memorySessions ?? [];
+
+  const meanConfidence = kpis?.meanConfidence ?? 0;
+  const firstPassRate = kpis?.firstPassRate ?? 0;
+  const groundedRate = kpis?.groundedRate ?? 0;
+
+  const filteredTraces = traces.filter((t: QueryTrace) =>
     t.user_query.toLowerCase().includes(searchTerm.toLowerCase()) ||
     t.dataset_name.toLowerCase().includes(searchTerm.toLowerCase()) ||
     (t.final_answer && t.final_answer.toLowerCase().includes(searchTerm.toLowerCase()))
@@ -32,7 +59,7 @@ export default function ObservabilityPage() {
 
   return (
     <div className="p-8 max-w-7xl mx-auto space-y-8">
-      
+
       {/* Header */}
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
         <div>
@@ -41,7 +68,7 @@ export default function ObservabilityPage() {
             RAG Observability & Telemetry
           </h1>
           <p className="text-slate-500 text-sm mt-1">
-            Real-time evaluation metrics, precision & recall statistics, and Self-RAG execution traces.
+            Real-time evaluation metrics, confidence & first-pass resolution statistics, and Self-RAG execution traces.
           </p>
         </div>
 
@@ -55,77 +82,74 @@ export default function ObservabilityPage() {
         </button>
       </div>
 
+      {/* Fetch Error Banner */}
+      {isError && (
+        <div
+          role="alert"
+          className="glass-panel p-4 border border-amber-200 bg-amber-50/80 text-amber-800 flex items-center justify-between gap-4 text-sm"
+        >
+          <span className="flex items-center gap-2 font-medium">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            Failed to fetch observability telemetry. Showing fallback values.
+          </span>
+          <button
+            onClick={() => refetch()}
+            className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 transition-colors"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       {/* 1. KPI Metrics Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
-        
-        {/* Context Precision */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+
+        {/* Mean Reflection Confidence */}
         <div className="glass-panel p-5 flex flex-col justify-between relative overflow-hidden">
           <div className="flex justify-between items-start">
-            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Context Precision</span>
+            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Mean Confidence</span>
             <span className="p-2 bg-emerald-50 text-emerald-600 rounded-lg">
               <Target className="w-5 h-5" />
             </span>
           </div>
           <div className="my-3">
             <span className="text-3xl font-extrabold text-slate-800">
-              {isLoading ? '...' : `${kpis.precision}%`}
+              {isLoading ? '...' : isError ? '—' : `${meanConfidence}%`}
             </span>
             <div className="w-full bg-slate-100 h-2 rounded-full mt-2 overflow-hidden">
-              <div 
+              <div
                 className="bg-gradient-to-r from-emerald-400 to-emerald-500 h-full transition-all duration-500"
-                style={{ width: `${Math.min(100, kpis.precision || 0)}%` }}
+                style={{ width: `${Math.min(100, meanConfidence)}%` }}
               />
             </div>
           </div>
-          <span className="text-[11px] text-slate-400">Signal-to-noise ratio in retrieved context</span>
+          <span className="text-[11px] text-slate-400">Average self-reported reflection confidence</span>
         </div>
 
-        {/* Context Recall */}
+        {/* First-Pass Resolution Rate */}
         <div className="glass-panel p-5 flex flex-col justify-between relative overflow-hidden">
           <div className="flex justify-between items-start">
-            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Context Recall</span>
+            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">First-Pass Rate</span>
             <span className="p-2 bg-blue-50 text-blue-600 rounded-lg">
               <Zap className="w-5 h-5" />
             </span>
           </div>
           <div className="my-3">
             <span className="text-3xl font-extrabold text-slate-800">
-              {isLoading ? '...' : `${kpis.recall}%`}
+              {isLoading ? '...' : isError ? '—' : `${firstPassRate}%`}
             </span>
             <div className="w-full bg-slate-100 h-2 rounded-full mt-2 overflow-hidden">
-              <div 
+              <div
                 className="bg-gradient-to-r from-blue-400 to-blue-500 h-full transition-all duration-500"
-                style={{ width: `${Math.min(100, kpis.recall || 0)}%` }}
+                style={{ width: `${Math.min(100, firstPassRate)}%` }}
               />
             </div>
           </div>
-          <span className="text-[11px] text-slate-400">Rate of initial 1st-pass retrieval completeness</span>
-        </div>
-
-        {/* F1 Groundedness Score */}
-        <div className="glass-panel p-5 flex flex-col justify-between relative overflow-hidden ring-2 ring-emerald-500/20">
-          <div className="flex justify-between items-start">
-            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">F1 Quality Score</span>
-            <span className="p-2 bg-purple-50 text-purple-600 rounded-lg">
-              <Sparkles className="w-5 h-5" />
-            </span>
-          </div>
-          <div className="my-3">
-            <span className="text-3xl font-extrabold text-slate-800">
-              {isLoading ? '...' : `${kpis.f1Score}%`}
-            </span>
-            <div className="w-full bg-slate-100 h-2 rounded-full mt-2 overflow-hidden">
-              <div 
-                className="bg-gradient-to-r from-purple-400 to-indigo-500 h-full transition-all duration-500"
-                style={{ width: `${Math.min(100, kpis.f1Score || 0)}%` }}
-              />
-            </div>
-          </div>
-          <span className="text-[11px] text-slate-400">Harmonic mean of Precision & Recall</span>
+          <span className="text-[11px] text-slate-400">Queries answered without re-retrieval loops</span>
         </div>
 
         {/* Self-RAG Grounded Rate */}
-        <div className="glass-panel p-5 flex flex-col justify-between relative overflow-hidden">
+        <div className="glass-panel p-5 flex flex-col justify-between relative overflow-hidden ring-2 ring-emerald-500/20">
           <div className="flex justify-between items-start">
             <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Grounded Answers</span>
             <span className="p-2 bg-teal-50 text-teal-600 rounded-lg">
@@ -134,16 +158,16 @@ export default function ObservabilityPage() {
           </div>
           <div className="my-3">
             <span className="text-3xl font-extrabold text-slate-800">
-              {isLoading ? '...' : `${kpis.groundedRate}%`}
+              {isLoading ? '...' : isError ? '—' : `${groundedRate}%`}
             </span>
             <div className="w-full bg-slate-100 h-2 rounded-full mt-2 overflow-hidden">
-              <div 
+              <div
                 className="bg-gradient-to-r from-teal-400 to-emerald-400 h-full transition-all duration-500"
-                style={{ width: `${Math.min(100, kpis.groundedRate || 0)}%` }}
+                style={{ width: `${Math.min(100, groundedRate)}%` }}
               />
             </div>
           </div>
-          <span className="text-[11px] text-slate-400">{kpis.totalQueries || 0} total queries processed</span>
+          <span className="text-[11px] text-slate-400">{kpis?.totalQueries ?? 0} total queries processed</span>
         </div>
 
       </div>
@@ -152,39 +176,39 @@ export default function ObservabilityPage() {
       <div className="glass-panel p-4 flex flex-wrap justify-around items-center gap-4 text-center">
         <div>
           <span className="text-xs text-slate-400 uppercase font-semibold">Datasets</span>
-          <p className="text-lg font-bold text-slate-700">{kpis.totalDatasets || 0}</p>
+          <p className="text-lg font-bold text-slate-700">{kpis?.totalDatasets ?? 0}</p>
         </div>
         <div className="h-8 w-px bg-slate-200" />
         <div>
           <span className="text-xs text-slate-400 uppercase font-semibold">Documents</span>
-          <p className="text-lg font-bold text-slate-700">{kpis.totalDocuments || 0}</p>
+          <p className="text-lg font-bold text-slate-700">{kpis?.totalDocuments ?? 0}</p>
         </div>
         <div className="h-8 w-px bg-slate-200" />
         <div>
           <span className="text-xs text-slate-400 uppercase font-semibold">Vector Chunks</span>
-          <p className="text-lg font-bold text-slate-700">{kpis.totalChunks || 0}</p>
+          <p className="text-lg font-bold text-slate-700">{kpis?.totalChunks ?? 0}</p>
         </div>
         <div className="h-8 w-px bg-slate-200" />
         <div>
           <span className="text-xs text-slate-400 uppercase font-semibold">Reflection Loop Rate</span>
-          <p className="text-lg font-bold text-slate-700">{kpis.reflectionLoopRate || 0}%</p>
+          <p className="text-lg font-bold text-slate-700">{kpis?.reflectionLoopRate ?? 0}%</p>
         </div>
       </div>
 
       {/* Tabs Section */}
       <div className="space-y-4">
         <div className="flex border-b border-slate-200 gap-2">
-          {[
+          {([
             { id: 'traces', label: 'Query Execution Traces', icon: Eye },
             { id: 'datasets', label: 'Per-Dataset RAG Stats', icon: Database },
             { id: 'rewrites', label: 'Self-RAG Query Rewrites', icon: BrainCircuit },
             { id: 'memory', label: 'Memory & Entity Inspector', icon: BookOpen },
-          ].map((tab) => {
+          ] as const).map((tab) => {
             const Icon = tab.icon;
             return (
               <button
                 key={tab.id}
-                onClick={() => setActiveTab(tab.id as any)}
+                onClick={() => setActiveTab(tab.id)}
                 className={`flex items-center gap-2 px-4 py-2.5 text-sm font-semibold border-b-2 transition-all ${
                   activeTab === tab.id
                     ? 'border-emerald-500 text-emerald-600 bg-emerald-50/50 rounded-t-lg'
@@ -234,15 +258,25 @@ export default function ObservabilityPage() {
                     {filteredTraces.length === 0 ? (
                       <tr>
                         <td colSpan={6} className="p-8 text-center text-slate-400">
-                          No query execution traces found. Start a chat to generate live traces!
+                          {isError
+                            ? 'Unable to load query execution traces.'
+                            : 'No query execution traces found. Start a chat to generate live traces!'}
                         </td>
                       </tr>
                     ) : (
-                      filteredTraces.map((t: any) => (
-                        <tr 
-                          key={t.id} 
+                      filteredTraces.map((t: QueryTrace) => (
+                        <tr
+                          key={t.id}
+                          tabIndex={0}
                           onClick={() => setSelectedTrace(t)}
-                          className="hover:bg-emerald-50/40 transition-colors cursor-pointer"
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setSelectedTrace(t);
+                            }
+                          }}
+                          className="hover:bg-emerald-50/40 focus:outline-none focus:bg-emerald-50/60 transition-colors cursor-pointer"
                         >
                           <td className="p-3.5 font-medium text-slate-800 max-w-xs truncate">{t.user_query}</td>
                           <td className="p-3.5 text-slate-600">{t.dataset_name}</td>
@@ -285,30 +319,30 @@ export default function ObservabilityPage() {
                   <th className="p-4">Dataset Name</th>
                   <th className="p-4">Documents</th>
                   <th className="p-4">Total Queries</th>
-                  <th className="p-4">Precision %</th>
-                  <th className="p-4">Recall %</th>
-                  <th className="p-4">F1 Score %</th>
+                  <th className="p-4">Supported</th>
+                  <th className="p-4">Mean Confidence %</th>
+                  <th className="p-4">First-Pass Rate %</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {datasetStats.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="p-8 text-center text-slate-400">No dataset statistics available yet.</td>
+                    <td colSpan={6} className="p-8 text-center text-slate-400">
+                      {isError ? 'Unable to load dataset statistics.' : 'No dataset statistics available yet.'}
+                    </td>
                   </tr>
                 ) : (
-                  datasetStats.map((ds: any) => (
+                  datasetStats.map((ds: DatasetStat) => (
                     <tr key={ds.dataset_id} className="hover:bg-slate-50/50">
                       <td className="p-4 font-semibold text-slate-800">{ds.dataset_name}</td>
                       <td className="p-4 text-slate-600">{ds.document_count}</td>
                       <td className="p-4 font-bold text-slate-700">{ds.total_queries}</td>
+                      <td className="p-4 text-slate-600">{ds.supported_queries}</td>
                       <td className="p-4">
-                        <span className="text-emerald-700 font-semibold">{ds.precision}%</span>
+                        <span className="text-emerald-700 font-semibold">{ds.meanConfidence}%</span>
                       </td>
                       <td className="p-4">
-                        <span className="text-blue-700 font-semibold">{ds.recall}%</span>
-                      </td>
-                      <td className="p-4">
-                        <span className="text-purple-700 font-extrabold">{ds.f1_score}%</span>
+                        <span className="text-blue-700 font-semibold">{ds.firstPassRate}%</span>
                       </td>
                     </tr>
                   ))
@@ -331,11 +365,13 @@ export default function ObservabilityPage() {
 
             {queryRewrites.length === 0 ? (
               <div className="p-8 text-center text-slate-400 border border-dashed rounded-xl">
-                No query rewrites recorded yet. Queries requiring multi-step reflection will log here.
+                {isError
+                  ? 'Unable to load query rewrite logs.'
+                  : 'No query rewrites recorded yet. Queries requiring multi-step reflection will log here.'}
               </div>
             ) : (
               <div className="space-y-3">
-                {queryRewrites.map((qr: any, idx: number) => (
+                {queryRewrites.map((qr: QueryRewrite, idx: number) => (
                   <div key={idx} className="bg-white/80 border border-slate-200 rounded-xl p-4 space-y-2 shadow-sm">
                     <div className="flex items-center justify-between text-xs font-semibold">
                       <span className="text-slate-400">Iteration {qr.iteration}</span>
@@ -363,10 +399,12 @@ export default function ObservabilityPage() {
           <div className="space-y-4">
             {memorySessions.length === 0 ? (
               <div className="glass-panel p-8 text-center text-slate-400">
-                No active memory sessions found. Start a conversation in Chat to generate rolling summaries.
+                {isError
+                  ? 'Unable to load memory sessions.'
+                  : 'No active memory sessions found. Start a conversation in Chat to generate rolling summaries.'}
               </div>
             ) : (
-              memorySessions.map((sess: any) => (
+              memorySessions.map((sess: MemorySession) => (
                 <div key={sess.id} className="glass-panel p-6 space-y-4">
                   <div className="flex justify-between items-center border-b border-slate-100 pb-3">
                     <div>
@@ -402,9 +440,19 @@ export default function ObservabilityPage() {
 
       {/* TRACE DETAIL MODAL */}
       {selectedTrace && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="glass-panel bg-white w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl rounded-2xl">
-            
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setSelectedTrace(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Query trace detail"
+            className="glass-panel bg-white w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl rounded-2xl"
+          >
+
             {/* Modal Header */}
             <div className="p-5 border-b border-slate-200 flex justify-between items-center bg-slate-50/80">
               <div>
@@ -414,8 +462,10 @@ export default function ObservabilityPage() {
                 </h3>
                 <span className="text-xs text-slate-400">Dataset: {selectedTrace.dataset_name}</span>
               </div>
-              <button 
+              <button
+                ref={closeButtonRef}
                 onClick={() => setSelectedTrace(null)}
+                aria-label="Close trace detail"
                 className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-200 transition-colors"
               >
                 <X className="w-5 h-5" />
@@ -424,7 +474,7 @@ export default function ObservabilityPage() {
 
             {/* Modal Body */}
             <div className="p-6 overflow-y-auto custom-scrollbar space-y-6">
-              
+
               {/* Question & Answer */}
               <div className="space-y-3">
                 <div className="bg-slate-900 text-white p-4 rounded-xl">
@@ -442,11 +492,11 @@ export default function ObservabilityPage() {
 
               {/* Reflection Details */}
               <div className="space-y-4">
-                <h4 className="font-bold text-slate-800 text-sm uppercase tracking-wider text-slate-500 border-b pb-2">
+                <h4 className="font-bold text-sm uppercase tracking-wider text-slate-500 border-b pb-2">
                   Self-RAG Evaluation Traces ({selectedTrace.reflections?.length || 0} Pass)
                 </h4>
 
-                {selectedTrace.reflections?.map((ref: any, idx: number) => (
+                {selectedTrace.reflections?.map((ref: ReflectionData, idx: number) => (
                   <div key={idx} className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
                     <div className="flex justify-between items-center">
                       <span className="font-bold text-slate-700 text-xs">Iteration {ref.iteration}</span>
@@ -469,11 +519,13 @@ export default function ObservabilityPage() {
                       <span className="text-xs font-semibold text-slate-500 uppercase flex items-center gap-1">
                         <FileText className="w-3.5 h-3.5" /> Retrieved Document Chunks ({ref.retrieved_chunks.length})
                       </span>
-                      {ref.retrieved_chunks.map((c: any, cIdx: number) => (
+                      {ref.retrieved_chunks.map((c: ChunkData, cIdx: number) => (
                         <div key={cIdx} className="bg-white p-3 rounded-lg border border-slate-200 text-xs">
                           <div className="flex justify-between font-semibold text-slate-700 mb-1">
                             <span>{c.file_name}</span>
-                            <span className="text-slate-400 font-normal">Score: {c.confidence_score?.toFixed(3)}</span>
+                            <span className="text-slate-400 font-normal">
+                              Score: {typeof c.confidence_score === 'number' ? c.confidence_score.toFixed(3) : 'N/A'}
+                            </span>
                           </div>
                           <p className="text-slate-500 line-clamp-3">{c.content}</p>
                         </div>

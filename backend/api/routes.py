@@ -90,7 +90,7 @@ async def delete_dataset(dataset_id: int, db: AsyncSession = Depends(get_db)):
 
 @router.get("/observability")
 async def observability(db: AsyncSession = Depends(get_db)):
-    """Full telemetry stats, Precision, Recall, F1 score, query traces, and memory status."""
+    """Full telemetry stats, mean confidence, first-pass rate, query traces, and memory status."""
     return await get_observability_data(db)
 
 @router.get("/stats")
@@ -220,20 +220,10 @@ async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
         final_answer = "I could not find sufficient evidence in the uploaded documents."
 
     # Save message + update memory (triggers summarizer every N turns)
-    await memory_service.save_message(session, request.query, final_answer, db)
+    chat_hist = await memory_service.save_message(session, request.query, final_answer, db)
     await memory_service.update_memory(session, db)
-    
-    # Save reflections to DB
-    # Fetch the latest chat record we just saved
-    latest_chat_result = await db.execute(
-        select(ChatHistory)
-        .where(ChatHistory.session_id == session.id)
-        .order_by(ChatHistory.created_at.desc())
-        .limit(1)
-    )
-    chat_hist = latest_chat_result.scalar_one()
-    
-    # Save reflections to DB
+
+    # Save reflections to DB using the request-specific ChatHistory record
     reflection_logs = []
     for r in reflections:
         db_reflection = ReflectionLog(

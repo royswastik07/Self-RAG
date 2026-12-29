@@ -1,4 +1,5 @@
 import json
+import logging
 import uuid
 from typing import Optional
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,6 +9,7 @@ from groq import AsyncGroq
 from database.models import Session, ChatHistory
 from core.config import settings
 
+logger = logging.getLogger(__name__)
 client = AsyncGroq(api_key=settings.GROQ_API_KEY)
 
 SUMMARIZE_EVERY_N_TURNS = 3
@@ -33,7 +35,10 @@ async def get_or_create_session(dataset_id: int, db: AsyncSession, session_id: O
     """Get an existing session by ID, or get the most recent session for dataset, or create a new one."""
     if session_id:
         result = await db.execute(
-            select(Session).where(Session.id == session_id)
+            select(Session).where(
+                Session.id == session_id,
+                Session.dataset_id == dataset_id,
+            )
         )
         session = result.scalar_one_or_none()
         if session:
@@ -148,7 +153,11 @@ async def update_memory(session: Session, db: AsyncSession):
     await db.commit()
 
     if session.turn_count % SUMMARIZE_EVERY_N_TURNS == 0:
-        await _run_summarizer(session, db)
+        try:
+            await _run_summarizer(session, db)
+        except Exception:
+            await db.rollback()
+            logger.exception("Failed to update conversation memory for session %s", session.id)
 
 
 async def _run_summarizer(session: Session, db: AsyncSession):

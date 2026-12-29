@@ -1,6 +1,5 @@
-import React from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { getObservabilityData, getDatasets } from '../services/api';
+import { getObservabilityData, getDatasets, type DatasetSummary, type QueryTrace } from '../services/api';
 import { Link } from 'react-router-dom';
 import { 
   Activity, Database, MessageSquare, FileText, CheckCircle2, AlertCircle, 
@@ -8,18 +7,26 @@ import {
 } from 'lucide-react';
 
 export default function DashboardPage() {
-  const { data: telemetry, isLoading: telemetryLoading } = useQuery({
+  const {
+    data: telemetry,
+    isLoading: telemetryLoading,
+    isError: telemetryError,
+  } = useQuery({
     queryKey: ['observability'],
     queryFn: getObservabilityData,
   });
 
-  const { data: datasets, isLoading: datasetsLoading } = useQuery({
+  const {
+    data: datasets,
+    isLoading: datasetsLoading,
+    isError: datasetsError,
+  } = useQuery({
     queryKey: ['datasets'],
     queryFn: getDatasets,
   });
 
-  const kpis = telemetry?.kpis || {};
-  const traces = telemetry?.traces || [];
+  const kpis = telemetry?.kpis;
+  const traces = telemetry?.traces ?? [];
 
   return (
     <div className="p-8 max-w-7xl mx-auto space-y-8">
@@ -74,7 +81,7 @@ export default function DashboardPage() {
             <Database className="w-4 h-4 text-emerald-500" />
           </div>
           <span className="text-3xl font-extrabold text-slate-800">
-            {telemetryLoading ? '...' : (kpis.totalDatasets || 0)}
+            {telemetryLoading ? '...' : telemetryError ? '—' : (kpis?.totalDatasets ?? 0)}
           </span>
           <span className="text-xs text-slate-400">Knowledge repositories</span>
         </div>
@@ -85,7 +92,7 @@ export default function DashboardPage() {
             <FileText className="w-4 h-4 text-blue-500" />
           </div>
           <span className="text-3xl font-extrabold text-slate-800">
-            {telemetryLoading ? '...' : (kpis.totalDocuments || 0)}
+            {telemetryLoading ? '...' : telemetryError ? '—' : (kpis?.totalDocuments ?? 0)}
           </span>
           <span className="text-xs text-slate-400">Indexed PDFs, DOCX, XLSX, Images</span>
         </div>
@@ -96,7 +103,7 @@ export default function DashboardPage() {
             <Layers className="w-4 h-4 text-purple-500" />
           </div>
           <span className="text-3xl font-extrabold text-slate-800">
-            {telemetryLoading ? '...' : (kpis.totalChunks || 0)}
+            {telemetryLoading ? '...' : telemetryError ? '—' : (kpis?.totalChunks ?? 0)}
           </span>
           <span className="text-xs text-slate-400">Embedded in Qdrant store</span>
         </div>
@@ -107,9 +114,11 @@ export default function DashboardPage() {
             <CheckCircle2 className="w-4 h-4 text-emerald-500" />
           </div>
           <span className="text-3xl font-extrabold text-slate-800">
-            {telemetryLoading ? '...' : `${kpis.groundedRate || 0}%`}
+            {telemetryLoading ? '...' : telemetryError ? '—' : `${kpis?.groundedRate ?? 0}%`}
           </span>
-          <span className="text-xs text-slate-400">{kpis.totalQueries || 0} total queries answered</span>
+          <span className="text-xs text-slate-400">
+            {telemetryError ? 'Telemetry unavailable' : `${kpis?.totalQueries ?? 0} total queries answered`}
+          </span>
         </div>
       </div>
 
@@ -131,6 +140,11 @@ export default function DashboardPage() {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             {datasetsLoading ? (
               <div className="col-span-2 glass-panel p-8 text-center text-slate-400">Loading datasets...</div>
+            ) : datasetsError ? (
+              <div className="col-span-2 glass-panel p-8 text-center text-amber-700 flex items-center justify-center gap-2 text-sm">
+                <AlertCircle className="w-4 h-4" />
+                Failed to load datasets. Please try again.
+              </div>
             ) : datasets?.length === 0 ? (
               <div className="col-span-2 glass-panel p-8 text-center text-slate-400 border border-dashed rounded-xl space-y-3">
                 <p>No datasets created yet.</p>
@@ -139,7 +153,7 @@ export default function DashboardPage() {
                 </Link>
               </div>
             ) : (
-              datasets?.map((ds: any) => (
+              datasets?.map((ds: DatasetSummary) => (
                 <div key={ds.id} className="glass-panel p-5 space-y-3 hover:shadow-md transition-all flex flex-col justify-between">
                   <div>
                     <h3 className="font-bold text-slate-800 text-base">{ds.name}</h3>
@@ -183,12 +197,21 @@ export default function DashboardPage() {
           </div>
 
           <div className="glass-panel p-4 space-y-3">
-            {traces.length === 0 ? (
+            {telemetryLoading ? (
+              <div className="text-center p-6 text-xs text-slate-400">
+                Loading recent queries...
+              </div>
+            ) : telemetryError ? (
+              <div className="text-center p-6 text-xs text-amber-700 flex flex-col items-center gap-1.5">
+                <AlertCircle className="w-4 h-4" />
+                <span>Failed to load recent queries.</span>
+              </div>
+            ) : traces.length === 0 ? (
               <div className="text-center p-6 text-xs text-slate-400">
                 No recent chat queries. Ask questions in Chat to see activity here!
               </div>
             ) : (
-              traces.slice(0, 5).map((t: any) => (
+              traces.slice(0, 5).map((t: QueryTrace) => (
                 <div key={t.id} className="p-3 bg-white/60 border border-slate-100 rounded-xl space-y-1.5 shadow-sm">
                   <div className="flex justify-between items-center text-xs">
                     <span className="font-semibold text-slate-700 truncate max-w-[160px]">{t.dataset_name}</span>
