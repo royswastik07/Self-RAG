@@ -209,11 +209,14 @@ async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
             raise HTTPException(status_code=503, detail=str(e))
         
         # 3. Reflection
-        reflection_result = await reflection_service.evaluate_and_reflect(
-            query=current_query, 
-            context=context_text, 
-            draft_answer=draft_answer
-        )
+        try:
+            reflection_result = await reflection_service.evaluate_and_reflect(
+                query=current_query, 
+                context=context_text, 
+                draft_answer=draft_answer
+            )
+        except RuntimeError as e:
+            raise HTTPException(status_code=503, detail=str(e))
         
         reflection_data = ReflectionData(
             iteration=iteration + 1,
@@ -243,16 +246,6 @@ async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
         final_answer = "I could not find sufficient evidence in the uploaded documents."
         overridden = True
 
-    logger.info(
-        "[Chat] Done session=%s | iterations=%d | supported=%s | conf=%.2f | overridden=%s | total=%.0fms",
-        session.id,
-        len(reflections),
-        reflections[-1].is_supported,
-        reflections[-1].confidence,
-        overridden,
-        (time.perf_counter() - t_chat) * 1000,
-    )
-
     # Save message + update memory (triggers summarizer every N turns)
     chat_hist = await memory_service.save_message(session, request.query, final_answer, db)
     await memory_service.update_memory(session, db)
@@ -275,6 +268,15 @@ async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
         
     db.add_all(reflection_logs)
     await db.commit()
+    logger.info(
+        "[Chat] Done session=%s | iterations=%d | supported=%s | conf=%.2f | overridden=%s | total=%.0fms",
+        session.id,
+        len(reflections),
+        reflections[-1].is_supported,
+        reflections[-1].confidence,
+        overridden,
+        (time.perf_counter() - t_chat) * 1000,
+    )
     return ChatResponse(
         session_id=session.id,
         answer=final_answer,

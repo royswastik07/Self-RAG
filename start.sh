@@ -3,31 +3,12 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONDA_ENV="${SELF_RAG_CONDA_ENV:-self-rag}"
-OLLAMA_URL="${LLM_BASE_URL:-http://localhost:11434/v1}"
-OLLAMA_HEALTH_URL="${OLLAMA_URL%/v1}/api/tags"
 
 echo "================================================="
 echo "Starting Self-RAG Backend (Linux / WSL2)..."
 echo "================================================="
 
-# 1. Check Ollama (local GPU inference server)
-echo ""
-echo "Checking Ollama at ${OLLAMA_HEALTH_URL}..."
-if curl -fsS --max-time 3 "${OLLAMA_HEALTH_URL}" >/dev/null 2>&1; then
-  echo "[OK] Ollama is reachable."
-else
-  echo "[WARN] Ollama is not reachable at ${OLLAMA_HEALTH_URL}."
-  echo "       Start it with: sudo systemctl start ollama"
-  echo "       (or manually with OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_NUM_PARALLEL=1 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KEEP_ALIVE=5m ollama serve)"
-fi
-
-# 2. Start Docker databases
-echo ""
-echo "Starting Docker databases (PostgreSQL & Qdrant)..."
-cd "${ROOT_DIR}"
-docker compose up -d
-
-# 3. Locate & activate conda env
+# 1. Locate & activate conda env first so endpoint resolution matches backend config exactly
 if [[ -z "${CONDA_EXE:-}" ]]; then
   for candidate in "${HOME}/miniconda3/bin/conda" "${HOME}/anaconda3/bin/conda"; do
     if [[ -x "${candidate}" ]]; then
@@ -49,6 +30,28 @@ fi
 # shellcheck disable=SC1091
 source "${CONDA_BASE}/etc/profile.d/conda.sh"
 conda activate "${CONDA_ENV}"
+
+# 2. Resolve LLM_BASE_URL using the same Pydantic Settings loader & precedence as FastAPI
+#    (shell env vars > backend/.env [LF or CRLF] > config.py default)
+cd "${ROOT_DIR}/backend"
+OLLAMA_URL="$(python -c "from core.config import settings; print(settings.LLM_BASE_URL.strip().rstrip('/'))")"
+OLLAMA_HEALTH_URL="${OLLAMA_URL%/v1}/api/tags"
+
+echo ""
+echo "Checking Ollama at ${OLLAMA_HEALTH_URL}..."
+if curl -fsS --max-time 3 "${OLLAMA_HEALTH_URL}" >/dev/null 2>&1; then
+  echo "[OK] Ollama is reachable."
+else
+  echo "[WARN] Ollama is not reachable at ${OLLAMA_HEALTH_URL}."
+  echo "       Start it with: sudo systemctl start ollama"
+  echo "       (or manually with OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_NUM_PARALLEL=1 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KEEP_ALIVE=5m ollama serve)"
+fi
+
+# 3. Start Docker databases
+echo ""
+echo "Starting Docker databases (PostgreSQL & Qdrant)..."
+cd "${ROOT_DIR}"
+docker compose up -d
 
 # 4. Run Backend (FastAPI) bound to 0.0.0.0 so Windows frontend can reach localhost:8000
 echo ""

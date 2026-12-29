@@ -3,6 +3,7 @@ import base64
 import io
 import logging
 import re
+import threading
 import time
 import uuid
 
@@ -50,6 +51,9 @@ _FIGURE_CAPTION_RE = re.compile(
 # Minimum curve count on a page to treat vector art as a likely diagram/chart
 _MIN_VECTOR_CURVES = 15
 _MAX_RENDER_DIMENSION = 1600
+
+# pypdfium2/PDFium is not thread-safe across concurrent document/page operations.
+_PDFIUM_LOCK = threading.Lock()
 
 
 def _build_md_converter(use_vision: bool = True) -> MarkItDown:
@@ -118,26 +122,43 @@ def _detect_pdf_figure_pages(file_path: str) -> list[tuple[int, bool]]:
 
 
 def _render_pdf_page_to_jpeg_base64(pdf_doc: pdfium.PdfDocument, page_idx: int) -> str:
-    """Render a PDF page to a resized RGB JPEG encoded as base64."""
-    page = pdf_doc[page_idx]
-    bitmap = None
-    try:
-        bitmap = page.render(scale=settings.PDF_VISION_RENDER_SCALE)
-        pil_image = bitmap.to_pil().convert("RGB")
-        width, height = pil_image.size
-        longest = max(width, height)
-        if longest > _MAX_RENDER_DIMENSION:
-            ratio = _MAX_RENDER_DIMENSION / float(longest)
-            new_size = (max(1, int(width * ratio)), max(1, int(height * ratio)))
-            pil_image = pil_image.resize(new_size)
+    """Render a PDF page to a bounded RGB JPEG encoded as base64.
 
-        buffer = io.BytesIO()
-        pil_image.save(buffer, format="JPEG", quality=85)
-        return base64.b64encode(buffer.getvalue()).decode("ascii")
-    finally:
-        if bitmap is not None:
-            bitmap.close()
-        page.close()
+    Computes a bounded scale from page dimensions before PDFium allocates the bitmap
+    so large-format PDFs cannot spike memory, and serializes PDFium calls across threads.
+    """
+    with _PDFIUM_LOCK:
+        page = pdf_doc[page_idx]
+        bitmap = None
+        try:
+            page_w, page_h = page.get_size()
+            longest_pt = max(float(page_w or 0), float(page_h or 0))
+            if longest_pt > 0:
+                bounded_scale = min(
+                    float(settings.PDF_VISION_RENDER_SCALE),
+                    _MAX_RENDER_DIMENSION / longest_pt,
+                )
+            else:
+                bounded_scale = float(settings.PDF_VISION_RENDER_SCALE)
+
+            bitmap = page.render(scale=bounded_scale)
+            pil_image = bitmap.to_pil().convert("RGB")
+        finally:
+            if bitmap is not None:
+                bitmap.close()
+            page.close()
+
+    # Safety clamp for rounding (+1px) and encode outside the PDFium lock
+    width, height = pil_image.size
+    longest = max(width, height)
+    if longest > _MAX_RENDER_DIMENSION:
+        ratio = _MAX_RENDER_DIMENSION / float(longest)
+        new_size = (max(1, int(width * ratio)), max(1, int(height * ratio)))
+        pil_image = pil_image.resize(new_size)
+
+    buffer = io.BytesIO()
+    pil_image.save(buffer, format="JPEG", quality=85)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
 _NO_VISUALS_RE = re.compile(r"^\s*(?:no[\s_]*visuals?|none|n/?a)\b", flags=re.IGNORECASE)
@@ -281,7 +302,8 @@ def _extract_pdf_visual_sections(file_path: str) -> list[tuple[int, str]]:
     sections: list[tuple[int, str]] = []
     pdf_doc = None
     try:
-        pdf_doc = pdfium.PdfDocument(file_path)
+        with _PDFIUM_LOCK:
+            pdf_doc = pdfium.PdfDocument(file_path)
         for page_idx, has_large_image in candidate_pages:
             page_number = page_idx + 1
             t_render = time.perf_counter()
@@ -311,7 +333,8 @@ def _extract_pdf_visual_sections(file_path: str) -> list[tuple[int, str]]:
         logger.warning("PDF visual rendering failed for '%s': %s", file_path, exc)
     finally:
         if pdf_doc is not None:
-            pdf_doc.close()
+            with _PDFIUM_LOCK:
+                pdf_doc.close()
 
     if sections:
         logger.info("Added %d PDF visual description section(s) for '%s'.", len(sections), file_path)
@@ -369,12 +392,23 @@ def _split_document_into_chunks(
                 chunks.append(cleaned)
             else:
                 header = cleaned.splitlines()[0]
-                sub_chunks = text_splitter.split_text(cleaned)
-                for idx, sub in enumerate(sub_chunks):
-                    if idx > 0 and not sub.startswith(header):
-                        chunks.append(f"{header} (continued)\n\n{sub}")
-                    else:
-                        chunks.append(sub)
+                body = cleaned[len(header):].lstrip("\r\n")
+                header_prefix = f"{header}\n\n"
+                cont_prefix = f"{header} (continued)\n\n"
+                reserved = max(len(header_prefix), len(cont_prefix))
+                body_limit = max(200, max_visual_chunk - reserved)
+                body_overlap = min(chunk_overlap, max(0, body_limit // 4))
+                # Always use RecursiveCharacterTextSplitter so long visual paragraphs stay length-bounded
+                visual_splitter = RecursiveCharacterTextSplitter(
+                    chunk_size=body_limit,
+                    chunk_overlap=body_overlap,
+                    length_function=len,
+                    is_separator_regex=False,
+                )
+                sub_bodies = visual_splitter.split_text(body) if body else [""]
+                for idx, sub_body in enumerate(sub_bodies):
+                    prefix = header_prefix if idx == 0 else cont_prefix
+                    chunks.append(f"{prefix}{sub_body}".strip())
         else:
             chunks.extend(text_splitter.split_text(cleaned))
 

@@ -87,6 +87,9 @@ Return ONLY a valid JSON object with the following schema, and no other text or 
                 result["reason"][:160],
             )
             return result
+        except RuntimeError:
+            # Propagate connectivity/timeout errors so routes.py returns HTTP 503 instead of saving an evidence verdict.
+            raise
         except Exception as exc:
             logger.warning("Reflection evaluation failed; returning safe fallback: %s", exc)
             return {

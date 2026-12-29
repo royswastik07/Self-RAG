@@ -128,7 +128,7 @@ def _iter_balanced_json_objects(text: str) -> list[str]:
             elif ch == '"':
                 in_string = False
             continue
-        if ch == '"':
+        if ch == '"' and depth > 0:
             in_string = True
         elif ch == "{":
             if depth == 0:
@@ -248,6 +248,33 @@ def _extract_message_details(response: Any, *, elapsed_ms: float = 0.0, tag: str
     return content, hit_length_limit, has_reasoning
 
 
+async def _create_completion(client: AsyncOpenAI, kwargs: dict[str, Any]) -> Any:
+    """Call chat.completions.create with consistent connection/timeout error conversion."""
+    try:
+        return await client.chat.completions.create(**kwargs)
+    except (APIConnectionError, APITimeoutError) as exc:
+        raise RuntimeError(
+            f"Could not reach LLM server at {settings.LLM_BASE_URL} "
+            f"for model '{kwargs['model']}'. Ensure Ollama is running and the model is pulled."
+        ) from exc
+
+
+def _should_recover_from_truncation(
+    raw_text: str,
+    hit_limit: bool,
+    has_reasoning: bool,
+    keep_thinking: bool,
+) -> bool:
+    """Return True if a length-truncated response left no usable answer due to thinking."""
+    if not hit_limit:
+        return False
+    cleaned = raw_text.strip() if keep_thinking else strip_thinking(raw_text)
+    if cleaned:
+        return False
+    has_inline_thinking = "<think>" in (raw_text or "").lower()
+    return has_reasoning or has_inline_thinking
+
+
 async def chat_completion(
     messages: list[dict[str, Any]],
     *,
@@ -270,28 +297,21 @@ async def chat_completion(
     )
 
     t0 = time.perf_counter()
-    try:
-        response = await client.chat.completions.create(**kwargs)
-    except (APIConnectionError, APITimeoutError) as exc:
-        raise RuntimeError(
-            f"Could not reach LLM server at {settings.LLM_BASE_URL} "
-            f"for model '{kwargs['model']}'. Ensure Ollama is running and the model is pulled."
-        ) from exc
+    response = await _create_completion(client, kwargs)
 
     raw_text, hit_limit, has_reasoning = _extract_message_details(
         response,
         elapsed_ms=(time.perf_counter() - t0) * 1000,
         tag="chat",
     )
+    thinking_already_disabled = settings.LLM_DISABLE_THINKING if disable_thinking is None else disable_thinking
     if (
-        hit_limit
-        and not raw_text.strip()
-        and has_reasoning
+        _should_recover_from_truncation(raw_text, hit_limit, has_reasoning, keep_thinking)
         and settings.STRUCTURED_DISABLE_THINKING_ON_TRUNCATION
-        and not (settings.LLM_DISABLE_THINKING if disable_thinking is None else disable_thinking)
+        and not thinking_already_disabled
     ):
         logger.warning(
-            "Thinking exhausted max_tokens with empty content; retrying once with reasoning_effort='none'."
+            "Thinking exhausted max_tokens with no usable content; retrying once with reasoning_effort='none'."
         )
         retry_kwargs = _build_request_kwargs(
             messages,
@@ -302,14 +322,20 @@ async def chat_completion(
             disable_thinking=True,
         )
         t1 = time.perf_counter()
-        response = await client.chat.completions.create(**retry_kwargs)
-        raw_text, _, _ = _extract_message_details(
+        response = await _create_completion(client, retry_kwargs)
+        raw_text, hit_limit, _ = _extract_message_details(
             response,
             elapsed_ms=(time.perf_counter() - t1) * 1000,
             tag="chat:no_think_retry",
         )
 
-    return raw_text.strip() if keep_thinking else strip_thinking(raw_text)
+    final_text = raw_text.strip() if keep_thinking else strip_thinking(raw_text)
+    if hit_limit and not final_text:
+        raise RuntimeError(
+            f"LLM response from model '{kwargs['model']}' was truncated at max_tokens "
+            "before producing a usable answer."
+        )
+    return final_text
 
 
 async def structured_completion(
@@ -406,9 +432,7 @@ async def structured_completion(
             tag=f"{schema_name}:{mode}",
         )
         if (
-            hit_limit
-            and not raw_text.strip()
-            and has_reasoning
+            _should_recover_from_truncation(raw_text, hit_limit, has_reasoning, keep_thinking=False)
             and settings.STRUCTURED_DISABLE_THINKING_ON_TRUNCATION
             and not attempt_disable_thinking
         ):
@@ -485,10 +509,10 @@ async def check_llm_health(timeout_seconds: float = 5.0) -> dict[str, Any]:
 
             if settings.VISION_ENABLED:
                 vision_base = _effective_vision_base_url().rstrip("/")
-                if vision_base == base_url:
+                v_key = _effective_vision_api_key()
+                if vision_base == base_url and v_key == api_key:
                     vision_models = models
                 else:
-                    v_key = _effective_vision_api_key()
                     v_headers = {"Authorization": f"Bearer {v_key}"} if v_key else {}
                     v_resp = await client.get(f"{vision_base}/models", headers=v_headers)
                     v_resp.raise_for_status()

@@ -346,11 +346,11 @@ GROQ_API_KEY: str = ""
 
 **Example `.env` profiles:**
 
-| Profile | `LLM_BASE_URL` | `LLM_API_KEY` | `LLM_MODEL` | `VISION_LLM_MODEL` |
-| --- | --- | --- | --- | --- |
-| **Local Ollama (default)** | `http://localhost:11434/v1` | `ollama` | `qwen3:4b` | `qwen2.5vl:3b` |
-| **Prod vLLM / HF TGI** | `https://<your-endpoint>/v1` | `<token>` | `<hf-repo-id>` | `<vl-repo-id>` |
-| **Cloud Groq (benchmark)** | `https://api.groq.com/openai/v1` | `<groq-key>` | `openai/gpt-oss-120b` | `qwen/qwen3.6-27b` |
+| Profile | `LLM_BASE_URL` | `LLM_API_KEY` | `LLM_MODEL` | `VISION_LLM_MODEL` | `LLM_DISABLE_THINKING` / `REFLECTION_DISABLE_THINKING` |
+| --- | --- | --- | --- | --- | --- |
+| **Local Ollama (default)** | `http://localhost:11434/v1` | `ollama` | `qwen3:4b` | `qwen2.5vl:3b` | `false` / `true` |
+| **Prod vLLM / HF TGI** | `https://<your-endpoint>/v1` | `<token>` | `<hf-repo-id>` | `<vl-repo-id>` | model-dependent |
+| **Cloud Groq (benchmark)** | `https://api.groq.com/openai/v1` | `<groq-key>` | `openai/gpt-oss-120b` | `qwen/qwen3.6-27b` | `false` / **`false`** *(Groq `gpt-oss` accepts `low`/`medium`/`high`, not `"none"`)* |
 
 > Remember: `backend/.env` and `backend/.env.*` are in `.gitignore`. Keep real secrets out of git; document defaults directly in `config.py` and this doc (or add a root `.env.example` if desired).
 
