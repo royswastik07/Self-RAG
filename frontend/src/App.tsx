@@ -1,4 +1,3 @@
-import React from 'react';
 import { BrowserRouter as Router, Routes, Route, Link, useLocation } from 'react-router-dom';
 import { Database, MessageSquare, Settings, Activity, Eye } from 'lucide-react';
 import DatasetsPage from './pages/DatasetsPage';

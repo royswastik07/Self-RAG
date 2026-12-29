@@ -52,6 +52,8 @@ def test_config_defaults():
     assert isolated.EMBEDDING_DEVICE == "cpu"
     assert isolated.RERANKER_DEVICE == "cuda"
     assert isolated.RERANKER_FP16 is True
+    assert isolated.HYBRID_SEARCH_ENABLED is True
+    assert isolated.RRF_K == 60
     assert isolated.PRE_GEN_REWRITE_ENABLED is True
     assert isolated.VISION_MAX_RETRIES >= 1
 
@@ -567,8 +569,102 @@ def test_reranker_device_resolution_and_fp16_kwargs():
             assert r._build_model_kwargs("cuda") == {expected_key: torch.float16}
 
 
+def test_hybrid_bm25_and_rrf():
+    from services.hybrid_search import bm25_rank_chunks, reciprocal_rank_fusion, tokenize_for_bm25
+
+    tokens = tokenize_for_bm25("Explain ISO 27001 clause 7.3 and YOLO-CapsNet AP75 please")
+    assert "27001" in tokens
+    assert "7.3" in tokens
+    assert "yolo-capsnet" in tokens
+    assert "capsnet" in tokens
+    assert "ap75" in tokens
+    assert "please" not in tokens
+
+    corpus = [
+        {"key": "1_0", "text": "General overview of machine learning workflows in healthcare."},
+        {"key": "1_1", "text": "Clause 7.3 Awareness requires personnel to know the information security policy."},
+        {"key": "1_2", "text": "Table 3 reports AP50 of 95.68% and AP75 of 63.67% for the ProposedModel."},
+    ]
+    ranked = bm25_rank_chunks("ISO 27001 7.3 awareness", corpus, top_k=5)
+    assert ranked[0][0] == "1_1"
+    assert all(score > 0 for _, score in ranked)
+    assert bm25_rank_chunks("completelyabsenttoken", corpus) == []
+
+    # Document appearing in both dense and BM25 lists outranks single-list docs
+    fused = reciprocal_rank_fusion(
+        [["d1", "d2", "d3"], ["d3", "d4", "d1"]],
+        k=60,
+        weights=[1.0, 1.0],
+    )
+    top_two = {fused[0][0], fused[1][0]}
+    assert top_two == {"d1", "d3"}
+    assert fused[0][1] > fused[2][1]
+
+    # Duplicates inside a single list are ignored
+    fused_dedup = reciprocal_rank_fusion([["a", "a", "b"]], k=60)
+    assert fused_dedup[0][0] == "a"
+    assert abs(fused_dedup[0][1] - (1.0 / 61)) < 1e-12
+
+
+def test_retrieval_service_hybrid_and_dataset_filter():
+    async def _run():
+        fake_st = types.ModuleType("sentence_transformers")
+        fake_st.CrossEncoder = MagicMock()
+        fake_st.SentenceTransformer = MagicMock()
+        with patch.dict(sys.modules, {"sentence_transformers": fake_st}):
+            sys.modules.pop("services.reranker", None)
+            sys.modules.pop("services.retrieval", None)
+            from services.retrieval import RetrievalService
+            from services.vector_store import VectorStore
+
+            # Verify VectorStore.search passes a dataset_id Filter instead of ignoring it
+            vs = VectorStore()
+            vs.client = MagicMock()
+            col_list = SimpleNamespace(collections=[SimpleNamespace(name="documents")])
+            vs.client.get_collections = AsyncMock(return_value=col_list)
+            vs.client.query_points = AsyncMock(return_value=SimpleNamespace(points=[]))
+            await vs.search([0.1, 0.2], limit=5, dataset_id=42)
+            assert vs.client.query_points.await_args.kwargs["query_filter"] is not None
+
+            # Verify hybrid retrieval rescues an exact-match BM25 chunk missed by dense search
+            svc = RetrievalService()
+            dense_point = SimpleNamespace(
+                payload={"document_id": 1, "chunk_index": 0, "file_name": "paper.pdf", "text": "General lung CT text."}
+            )
+            bm25_corpus = [
+                {"key": "1_0", "chunk_index": 0, "file_name": "paper.pdf", "text": "General lung CT text."},
+                {"key": "1_5", "chunk_index": 5, "file_name": "paper.pdf", "text": "Clause 7.3 AP75 exact value 63.67%."},
+            ]
+            seen_texts: list[str] = []
+
+            async def fake_rerank(query, texts, top_k=5):
+                seen_texts.extend(texts)
+                return [(i, 0.9 - i * 0.1) for i in range(min(top_k, len(texts)))]
+
+            with (
+                patch("services.retrieval.generate_embedding", new=AsyncMock(return_value=[0.1, 0.2])),
+                patch("services.retrieval.vector_store.search", new=AsyncMock(return_value=[dense_point])),
+                patch.object(svc, "_load_bm25_corpus", new=AsyncMock(return_value=bm25_corpus)),
+                patch("services.retrieval.reranker_service.rerank", new=AsyncMock(side_effect=fake_rerank)),
+            ):
+                results = await svc.retrieve_and_rerank("AP75 7.3", dataset_id=1, db=MagicMock())
+
+            assert any("63.67%" in t for t in seen_texts)
+            assert len(results) == 2
+
+    asyncio.run(_run())
+
+
 def test_bib_preview_filter():
-    from api.routes import _BIB_PREVIEW_RE
+    # Mock CrossEncoder so CI never downloads the 2.2 GB reranker model just to test the regex
+    fake_st = types.ModuleType("sentence_transformers")
+    fake_st.CrossEncoder = MagicMock()
+    fake_st.SentenceTransformer = MagicMock()
+    with patch.dict(sys.modules, {"sentence_transformers": fake_st}):
+        sys.modules.pop("services.reranker", None)
+        sys.modules.pop("services.retrieval", None)
+        sys.modules.pop("api.routes", None)
+        from api.routes import _BIB_PREVIEW_RE
 
     assert _BIB_PREVIEW_RE.search("[20] Huang,Y.S.,Chou,P.R.")
     assert _BIB_PREVIEW_RE.search("CCBY-NC-ND")
@@ -591,6 +687,8 @@ def main():
         test_ingestion_vision_rendering_and_chunking,
         test_memory_preserves_state_and_caps_prompt,
         test_reranker_device_resolution_and_fp16_kwargs,
+        test_hybrid_bm25_and_rrf,
+        test_retrieval_service_hybrid_and_dataset_filter,
         test_bib_preview_filter,
     ]
     for fn in tests:

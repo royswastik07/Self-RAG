@@ -52,8 +52,8 @@ class VectorStore:
             return []
 
         qfilter = None
-        # if dataset_id:
-        #    qfilter = Filter(must=[FieldCondition(key="dataset_id", match=MatchValue(value=dataset_id))])
+        if dataset_id is not None:
+            qfilter = Filter(must=[FieldCondition(key="dataset_id", match=MatchValue(value=dataset_id))])
         
         response = await self.client.query_points(
             collection_name=collection_name,

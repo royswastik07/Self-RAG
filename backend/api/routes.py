@@ -203,7 +203,8 @@ async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
         retrieved_chunks = await retrieval_service.retrieve_and_rerank(
             query=current_query, 
             dataset_id=request.dataset_id,
-            embedding_models=embedding_models
+            embedding_models=embedding_models,
+            db=db,
         )
 
         # 1b. Pre-generation rewrite gate: skip wasting a full generation pass when retrieval is weak
@@ -402,6 +403,7 @@ async def chat_stream(request: ChatRequest, db: AsyncSession = Depends(get_db)):
                     query=current_query,
                     dataset_id=request.dataset_id,
                     embedding_models=embedding_models,
+                    db=db,
                 )
 
                 top_score = max(
