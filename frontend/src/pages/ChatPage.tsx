@@ -1,13 +1,14 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  chat,
+  streamChat,
   getDatasets,
   getDatasetSessions,
   createSession,
   deleteSession,
   renameSession,
   getSessionMessages,
+  type ChatStreamEvent,
   type ChunkData,
   type DatasetSummary,
   type ReflectionData,
@@ -17,9 +18,13 @@ import { Send, Bot, BrainCircuit, FileText, CheckCircle2, AlertCircle, Plus, Mes
 import ReactMarkdown from 'react-markdown';
 
 interface ChatMessage {
+  clientId?: string;
   role: 'user' | 'assistant';
   content: string;
   isLoading?: boolean;
+  statusMessage?: string;
+  thinkingText?: string;
+  error?: string;
   sources?: ChunkData[];
   reflections?: ReflectionData[] | null;
 }
@@ -34,9 +39,17 @@ export default function ChatPage() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
+  const [isStreaming, setIsStreaming] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const initializedDatasetRef = useRef<number | undefined>(undefined);
+  const streamAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      streamAbortRef.current?.abort();
+    };
+  }, []);
 
   // Fetch Datasets
   const { data: datasets } = useQuery({ queryKey: ['datasets'], queryFn: getDatasets });
@@ -77,6 +90,7 @@ export default function ChatPage() {
 
   // When dataset changes, reuse cached sessions query to select latest or create one
   useEffect(() => {
+    streamAbortRef.current?.abort();
     if (!selectedDataset) {
       initializedDatasetRef.current = undefined;
       setMessages([]);
@@ -126,6 +140,7 @@ export default function ChatPage() {
   const newChatMutation = useMutation({
     mutationFn: (datasetId: number) => createSession(datasetId),
     onSuccess: (newSess) => {
+      streamAbortRef.current?.abort();
       queryClient.invalidateQueries({ queryKey: ['sessions', selectedDataset] });
       setActiveSessionId(newSess.id);
       setMessages([]);
@@ -148,6 +163,7 @@ export default function ChatPage() {
     onSuccess: (_, deletedId) => {
       queryClient.invalidateQueries({ queryKey: ['sessions', selectedDataset] });
       if (activeSessionId === deletedId) {
+        streamAbortRef.current?.abort();
         // If deleted active session, pick remaining or clear
         const remaining = sessions?.filter(s => s.id !== deletedId);
         if (remaining && remaining.length > 0) {
@@ -163,42 +179,110 @@ export default function ChatPage() {
     }
   });
 
-  // Chat mutation
-  const chatMutation = useMutation({
-    mutationFn: (query: string) => chat(query, selectedDataset, activeSessionId),
-    onSuccess: (data) => {
-      setActiveSessionId(data.session_id);
-      // Refresh session list so updated title & turn count appear in sidebar
-      queryClient.invalidateQueries({ queryKey: ['sessions', selectedDataset] });
-      
+  // Stream chat over SSE, bound strictly to the originating conversation & assistant message
+  const runStreamChat = async (
+    query: string,
+    targetDatasetId: number,
+    targetSessionId: string | undefined,
+    targetMsgId: string
+  ) => {
+    streamAbortRef.current?.abort();
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+    setIsStreaming(true);
+
+    const isStillActive = () =>
+      streamAbortRef.current === controller && !controller.signal.aborted;
+
+    const updateTargetMessage = (updater: (msg: ChatMessage) => ChatMessage) => {
+      if (!isStillActive()) return;
       setMessages(prev => {
-        const newMsgs = [...prev];
-        const lastMsg = newMsgs[newMsgs.length - 1];
-        if (lastMsg?.isLoading) {
-          newMsgs[newMsgs.length - 1] = {
-            ...lastMsg,
-            isLoading: false,
-            content: data.answer,
-            sources: data.sources,
-            reflections: data.reflections,
-          };
-        }
-        setSelectedMessageIdx(newMsgs.length - 1);
-        return newMsgs;
+        const idx = prev.findIndex(m => m.clientId === targetMsgId && m.isLoading);
+        if (idx === -1) return prev;
+        const copy = [...prev];
+        copy[idx] = updater(copy[idx]);
+        return copy;
       });
-    },
-    onError: () => {
-      setMessages(prev => {
-        const newMsgs = [...prev];
-        const lastMsg = newMsgs[newMsgs.length - 1];
-        if (lastMsg.isLoading) {
-          lastMsg.isLoading = false;
-          lastMsg.content = "Sorry, an error occurred while generating the response.";
-        }
-        return newMsgs;
-      });
+    };
+
+    try {
+      await streamChat(
+        query,
+        targetDatasetId,
+        targetSessionId,
+        (event: ChatStreamEvent) => {
+          if (!isStillActive()) return;
+          if (event.type === 'meta') {
+            setActiveSessionId(event.session_id);
+          } else if (event.type === 'status') {
+            updateTargetMessage(msg => ({ ...msg, statusMessage: event.message }));
+          } else if (event.type === 'rewrite') {
+            updateTargetMessage(msg => ({
+              ...msg,
+              statusMessage: `Rewrote query: "${event.new_query.slice(0, 80)}${event.new_query.length > 80 ? '...' : ''}"`,
+            }));
+          } else if (event.type === 'thinking') {
+            updateTargetMessage(msg => ({
+              ...msg,
+              thinkingText: (msg.thinkingText || '') + event.delta,
+              statusMessage: msg.content ? msg.statusMessage : 'Reasoning...',
+            }));
+          } else if (event.type === 'token_reset') {
+            updateTargetMessage(msg => ({ ...msg, content: '', thinkingText: '' }));
+          } else if (event.type === 'token') {
+            updateTargetMessage(msg => ({
+              ...msg,
+              content: msg.content + event.delta,
+              statusMessage: 'Generating answer...',
+            }));
+          } else if (event.type === 'done') {
+            setActiveSessionId(event.session_id);
+            queryClient.invalidateQueries({ queryKey: ['sessions', targetDatasetId] });
+            setMessages(prev => {
+              const idx = prev.findIndex(m => m.clientId === targetMsgId && m.isLoading);
+              if (idx === -1) return prev;
+              const copy = [...prev];
+              copy[idx] = {
+                clientId: targetMsgId,
+                role: 'assistant',
+                isLoading: false,
+                content: event.answer,
+                sources: event.sources,
+                reflections: event.reflections,
+              };
+              setSelectedMessageIdx(idx);
+              return copy;
+            });
+          } else if (event.type === 'error') {
+            updateTargetMessage(msg => ({
+              ...msg,
+              isLoading: false,
+              statusMessage: undefined,
+              error: event.detail || 'Generation failed.',
+              content: msg.content,
+            }));
+          }
+        },
+        controller.signal
+      );
+    } catch (err) {
+      if ((err as Error)?.name !== 'AbortError' && isStillActive()) {
+        const errMsg = (err as Error)?.message || 'An error occurred while generating the response.';
+        updateTargetMessage(msg => ({
+          ...msg,
+          isLoading: false,
+          statusMessage: undefined,
+          error: errMsg,
+          content: msg.content,
+        }));
+      }
+    } finally {
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+        setIsStreaming(false);
+      }
     }
-  });
+  };
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -206,19 +290,31 @@ export default function ChatPage() {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!input.trim() || !selectedDataset) return;
+    if (!input.trim() || !selectedDataset || isStreaming) return;
+
+    const queryText = input;
+    const targetDatasetId = selectedDataset;
+    const targetSessionId = activeSessionId;
+    const targetMsgId = `stream_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
     setMessages(prev => [
       ...prev,
-      { role: 'user', content: input },
-      { role: 'assistant', content: '', isLoading: true }
+      { role: 'user', content: queryText },
+      {
+        clientId: targetMsgId,
+        role: 'assistant',
+        content: '',
+        isLoading: true,
+        statusMessage: 'Retrieving context...',
+      }
     ]);
-    chatMutation.mutate(input);
     setInput('');
+    void runStreamChat(queryText, targetDatasetId, targetSessionId, targetMsgId);
   };
 
   const handleSelectSession = async (sessId: string) => {
     if (editingSessionId === sessId) return;
+    streamAbortRef.current?.abort();
     setActiveSessionId(sessId);
     setSelectedMessageIdx(null);
     await loadSessionMessages(sessId);
@@ -427,13 +523,39 @@ export default function ChatPage() {
                   onClick={() => msg.role === 'assistant' && setSelectedMessageIdx(idx)}
                   >
                     {msg.isLoading ? (
-                      <div className="flex items-center gap-2 text-emerald-600 font-medium">
-                        <BrainCircuit className="w-5 h-5 animate-pulse" />
-                        Thinking & Reflecting...
+                      <div className="space-y-2">
+                        <div className="flex items-center gap-2 text-emerald-600 font-medium text-xs">
+                          <BrainCircuit className="w-4 h-4 animate-pulse shrink-0" />
+                          <span>{msg.statusMessage || 'Thinking & Reflecting...'}</span>
+                        </div>
+                        {msg.thinkingText && !msg.content && (
+                          <details className="text-xs text-slate-500 bg-slate-50/80 border border-slate-200/70 rounded-lg px-3 py-2">
+                            <summary className="cursor-pointer font-medium text-slate-600 select-none">
+                              Live reasoning ({msg.thinkingText.length} chars)
+                            </summary>
+                            <p className="mt-1.5 whitespace-pre-wrap max-h-40 overflow-y-auto custom-scrollbar font-mono text-[11px] leading-relaxed">
+                              {msg.thinkingText}
+                            </p>
+                          </details>
+                        )}
+                        {msg.content && (
+                          <div className="prose prose-slate prose-sm max-w-none">
+                            <ReactMarkdown>{msg.content}</ReactMarkdown>
+                          </div>
+                        )}
                       </div>
                     ) : (
                       <div className="prose prose-slate prose-sm max-w-none">
-                        <ReactMarkdown>{msg.content}</ReactMarkdown>
+                        {msg.content && <ReactMarkdown>{msg.content}</ReactMarkdown>}
+                        {msg.error && (
+                          <div className={`${msg.content ? 'mt-3 pt-2 border-t border-red-200/60' : ''} flex items-start gap-2 text-xs text-red-700 bg-red-50/80 border border-red-200 rounded-lg px-3 py-2`}>
+                            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-500" />
+                            <span>
+                              {msg.content ? 'Response incomplete — ' : ''}
+                              {msg.error}
+                            </span>
+                          </div>
+                        )}
                         {msg.reflections && (
                           <div className="mt-3 pt-3 border-t border-slate-200/50 flex gap-2 items-center text-xs font-medium text-slate-500">
                             {msg.reflections[msg.reflections.length - 1].is_supported ? (
@@ -467,12 +589,12 @@ export default function ChatPage() {
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 placeholder={selectedDataset ? "Ask about your documents..." : "Select a dataset first..."}
-                disabled={chatMutation.isPending || !selectedDataset}
+                disabled={isStreaming || !selectedDataset}
                 className="flex-1 rounded-xl border border-slate-200 bg-white/80 px-4 py-3 outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all shadow-inner disabled:opacity-50"
               />
               <button 
                 type="submit" 
-                disabled={chatMutation.isPending || !input.trim() || !selectedDataset}
+                disabled={isStreaming || !input.trim() || !selectedDataset}
                 className="bg-slate-900 text-white p-3 rounded-xl hover:bg-slate-800 transition-all shadow-md disabled:opacity-50 flex items-center justify-center w-12"
               >
                 <Send className="w-5 h-5" />

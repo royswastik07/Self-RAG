@@ -2,17 +2,18 @@ import json
 import logging
 import uuid
 from typing import Optional
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
-from groq import AsyncGroq
 
-from database.models import Session, ChatHistory
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from core.config import settings
+from database.models import ChatHistory, Session
+from services.llm_client import chat_completion, extract_json_object
 
 logger = logging.getLogger(__name__)
-client = AsyncGroq(api_key=settings.GROQ_API_KEY)
 
 SUMMARIZE_EVERY_N_TURNS = 3
+MAX_MEMORY_ANSWER_CHARS = 800  # Prevent huge multi-page essays from bloating summary/entity prompts
 
 
 async def create_session(dataset_id: int, db: AsyncSession, title: str = "New Conversation") -> Session:
@@ -23,7 +24,7 @@ async def create_session(dataset_id: int, db: AsyncSession, title: str = "New Co
         title=title,
         rolling_summary=None,
         entity_register="{}",
-        turn_count=0
+        turn_count=0,
     )
     db.add(session)
     await db.commit()
@@ -93,11 +94,8 @@ async def rename_session(session_id: str, new_title: str, db: AsyncSession) -> O
     return session
 
 
-
-
 async def load_memory_context(session: Session, db: AsyncSession) -> str:
     """Load and format the memory context to inject into the LLM prompt."""
-    # Fetch the last N raw messages as a buffer
     result = await db.execute(
         select(ChatHistory)
         .where(ChatHistory.session_id == session.id)
@@ -107,9 +105,16 @@ async def load_memory_context(session: Session, db: AsyncSession) -> str:
     recent_messages = list(reversed(result.scalars().all()))
 
     if not session.rolling_summary and not recent_messages:
-        return ""  # Fresh session, no memory yet
+        return ""
 
-    entities = json.loads(session.entity_register or "{}")
+    try:
+        entities = json.loads(session.entity_register or "{}")
+        if not isinstance(entities, dict):
+            entities = {}
+    except (json.JSONDecodeError, TypeError):
+        logger.warning("Corrupt entity_register for session %s; ignoring.", session.id)
+        entities = {}
+
     parts = ["=== CONVERSATION MEMORY ==="]
 
     if entities:
@@ -139,7 +144,7 @@ async def save_message(session: Session, user_query: str, final_answer: str, db:
     chat = ChatHistory(
         session_id=session.id,
         user_query=user_query,
-        final_answer=final_answer
+        final_answer=final_answer,
     )
     db.add(chat)
     await db.commit()
@@ -149,23 +154,37 @@ async def save_message(session: Session, user_query: str, final_answer: str, db:
 
 async def update_memory(session: Session, db: AsyncSession):
     """Increment turn count and trigger summarization every N turns."""
+    # Capture scalar ID before commit/rollback so async error logging never triggers MissingGreenlet.
+    session_id = session.id
     session.turn_count = (session.turn_count or 0) + 1
     await db.commit()
 
     if session.turn_count % SUMMARIZE_EVERY_N_TURNS == 0:
+        logger.info(
+            "[Memory] Triggering rolling summary update for session=%s (turn=%d).",
+            session_id,
+            session.turn_count,
+        )
         try:
             await _run_summarizer(session, db)
         except Exception:
             await db.rollback()
-            logger.exception("Failed to update conversation memory for session %s", session.id)
+            logger.exception("Failed to update conversation memory for session %s", session_id)
+    else:
+        logger.debug(
+            "[Memory] Session=%s turn=%d (next summary at turn %d).",
+            session_id,
+            session.turn_count,
+            ((session.turn_count // SUMMARIZE_EVERY_N_TURNS) + 1) * SUMMARIZE_EVERY_N_TURNS,
+        )
 
 
 async def _run_summarizer(session: Session, db: AsyncSession):
     """Run the LLM summarizer + entity extractor to compress conversation memory."""
-    # Fetch last N messages to summarize
+    session_id = session.id
     result = await db.execute(
         select(ChatHistory)
-        .where(ChatHistory.session_id == session.id)
+        .where(ChatHistory.session_id == session_id)
         .order_by(ChatHistory.created_at.desc())
         .limit(SUMMARIZE_EVERY_N_TURNS)
     )
@@ -174,7 +193,8 @@ async def _run_summarizer(session: Session, db: AsyncSession):
         return
 
     raw_exchanges = "\n".join([
-        f"User: {m.user_query}\nAI: {m.final_answer}"
+        f"User: {m.user_query}\nAI: {(m.final_answer or '')[:MAX_MEMORY_ANSWER_CHARS]}"
+        + ("..." if len(m.final_answer or "") > MAX_MEMORY_ANSWER_CHARS else "")
         for m in recent_messages
     ])
     current_summary = session.rolling_summary or "None yet."
@@ -196,13 +216,19 @@ New exchanges:
 
 Updated summary (200 words max):"""
 
-    summary_response = await client.chat.completions.create(
-        model=settings.LLM_MODEL,
+    new_summary = await chat_completion(
         messages=[{"role": "user", "content": summary_prompt}],
+        model=settings.LLM_MODEL,
         temperature=0.0,
-        max_tokens=300
+        max_tokens=settings.MEMORY_SUMMARY_MAX_TOKENS,
+        disable_thinking=settings.MEMORY_DISABLE_THINKING,
     )
-    new_summary = summary_response.choices[0].message.content.strip()
+    if not new_summary.strip():
+        logger.warning(
+            "Empty rolling summary returned for session %s; keeping previous summary.",
+            session_id,
+        )
+        new_summary = session.rolling_summary
 
     # --- Entity LLM call ---
     entity_prompt = f"""Extract and update key entities from this conversation exchange as a JSON object.
@@ -221,26 +247,42 @@ New exchange:
 
 Updated JSON:"""
 
-    entity_response = await client.chat.completions.create(
+    raw_entities = await chat_completion(
+        messages=[
+            {"role": "system", "content": "Return ONLY a valid JSON object mapping entity names to factual descriptions."},
+            {"role": "user", "content": entity_prompt},
+        ],
         model=settings.LLM_MODEL,
-        messages=[{"role": "user", "content": entity_prompt}],
         temperature=0.0,
-        max_tokens=500
+        max_tokens=settings.MEMORY_ENTITY_MAX_TOKENS,
+        response_format={"type": "json_object"},
+        disable_thinking=settings.MEMORY_DISABLE_THINKING,
     )
-    raw_entities = entity_response.choices[0].message.content.strip()
 
-    # Safely parse — fallback to existing if LLM returns bad JSON
     try:
-        # Strip markdown code fences if present
-        if raw_entities.startswith("```"):
-            raw_entities = raw_entities.split("```")[1]
-            if raw_entities.startswith("json"):
-                raw_entities = raw_entities[4:]
-        new_entities = json.dumps(json.loads(raw_entities.strip()))
-    except (json.JSONDecodeError, IndexError):
-        new_entities = current_entities  # Keep old if parse fails
+        parsed_entities = extract_json_object(raw_entities)
+        # Ensure clean JSON-serializable dict with string keys
+        normalized = {str(k): v for k, v in parsed_entities.items()}
+        new_entities = json.dumps(normalized)
+    except ValueError as exc:
+        logger.warning(
+            "Entity extraction JSON parse failed for session %s; keeping previous entities. Error: %s",
+            session_id,
+            exc,
+        )
+        new_entities = current_entities
 
     # Persist updated memory
     session.rolling_summary = new_summary
     session.entity_register = new_entities
     await db.commit()
+    try:
+        entity_count = len(json.loads(new_entities))
+    except Exception:
+        entity_count = -1
+    logger.info(
+        "[Memory] Updated session=%s | summary=%dch | entities=%d",
+        session_id,
+        len(new_summary or ""),
+        entity_count,
+    )

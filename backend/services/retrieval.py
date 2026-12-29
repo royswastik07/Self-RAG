@@ -1,8 +1,13 @@
+import logging
+import time
 from typing import List, Tuple, Dict, Any
 from services.vector_store import vector_store
 from services.embeddings import generate_embedding
 from services.reranker import reranker_service
 from core.config import settings
+
+logger = logging.getLogger(__name__)
+
 
 class RetrievalService:
     async def retrieve_and_rerank(
@@ -19,6 +24,7 @@ class RetrievalService:
         3. Reranks using cross-encoder.
         4. Returns Top-N reranked chunks.
         """
+        t0 = time.perf_counter()
         scored_points = []
         seen_points = set()
         
@@ -43,13 +49,16 @@ class RetrievalService:
                     scored_points.append(point)
 
         if not scored_points:
+            logger.info("[Retrieve] dataset=%s | 0 chunks found | query=%r", dataset_id, query[:80])
             return []
 
         # Extract texts for reranking
         texts = [point.payload.get("text", "") for point in scored_points]
 
         # 3. Rerank
+        t_rerank = time.perf_counter()
         reranked_indices_scores = await reranker_service.rerank(query, texts, top_k=top_k_rerank)
+        rerank_ms = (time.perf_counter() - t_rerank) * 1000
 
         # 4. Map back to original points and format
         final_chunks = []
@@ -64,6 +73,16 @@ class RetrievalService:
                 "confidence_score": float(score)
             })
 
+        top_scores = [f"{c['file_name']}:{c['confidence_score']:.3f}" for c in final_chunks]
+        logger.info(
+            "[Retrieve] dataset=%s | candidates=%d | kept=%d | total=%.0fms (rerank=%.0fms) | top=[%s]",
+            dataset_id,
+            len(scored_points),
+            len(final_chunks),
+            (time.perf_counter() - t0) * 1000,
+            rerank_ms,
+            ", ".join(top_scores),
+        )
         return final_chunks
 
 retrieval_service = RetrievalService()
