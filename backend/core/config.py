@@ -15,8 +15,8 @@ class Settings(BaseSettings):
     
     # Groq
     GROQ_API_KEY: str = ""
-    LLM_MODEL: str = "llama-3.3-70b-versatile"
-    VISION_LLM_MODEL: str = "meta-llama/llama-4-scout-17b-16e-instruct"
+    LLM_MODEL: str = "openai/gpt-oss-120b"
+    VISION_LLM_MODEL: str = "qwen/qwen3.6-27b"
     
     # RAG Settings
     CHUNK_SIZE: int = 1000

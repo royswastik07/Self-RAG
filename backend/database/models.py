@@ -1,8 +1,23 @@
 from sqlalchemy import Column, Integer, String, Float, ForeignKey, DateTime, Boolean, Text
 from sqlalchemy.orm import declarative_base, relationship
 from sqlalchemy.sql import func
+import uuid
 
 Base = declarative_base()
+
+class Session(Base):
+    __tablename__ = "sessions"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
+    dataset_id = Column(Integer, ForeignKey("datasets.id", ondelete="CASCADE"))
+    title = Column(String, default="New Conversation")
+    rolling_summary = Column(Text, nullable=True)
+    entity_register = Column(Text, nullable=True, default="{}")
+    turn_count = Column(Integer, default=0)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    messages = relationship("ChatHistory", back_populates="session", cascade="all, delete-orphan")
 
 class Dataset(Base):
     __tablename__ = "datasets"
@@ -46,11 +61,12 @@ class ChatHistory(Base):
     __tablename__ = "chat_history"
 
     id = Column(Integer, primary_key=True, index=True)
-    session_id = Column(String, index=True)
+    session_id = Column(String, ForeignKey("sessions.id", ondelete="CASCADE"), nullable=True, index=True)
     user_query = Column(Text)
     final_answer = Column(Text)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     
+    session = relationship("Session", back_populates="messages")
     reflections = relationship("ReflectionLog", back_populates="chat", cascade="all, delete-orphan")
 
 class ReflectionLog(Base):
