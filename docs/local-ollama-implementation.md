@@ -84,7 +84,7 @@ Observed on this laptop (Windows):
 
 - **GPU:** `NVIDIA GeForce RTX 3050` — **6 GB VRAM (`6144 MiB`)**
 - **Backend Python venv (`backend/.venv`):** `torch 2.13.0+cpu` (`cuda: False`).
-- **WSL2 conda env (`self-rag`):** `torch 2.16.0` (CUDA wheel installed on Linux). To guarantee `bge-small-en-v1.5` and `bge-reranker-large` do **not** steal ~2.3 GB of VRAM from Ollama, `config.py` explicitly pins `EMBEDDING_DEVICE="cpu"` and `RERANKER_DEVICE="cpu"`.
+- **WSL2 conda env (`self-rag`):** `torch 2.16.0` (CUDA wheel installed on Linux). `EMBEDDING_DEVICE="cpu"` keeps embeddings off VRAM; `RERANKER_DEVICE="cuda"` runs `BAAI/bge-reranker-large` on GPU in **FP16** (`~1.5 GB VRAM`, `batch_size=8`) to cut rerank latency from `13.4s` down to sub-second while fitting alongside `qwen3:4b` (`3.2 GB`) inside 6 GB VRAM. Automatically falls back to `cpu` when CUDA is unavailable (e.g. Windows `torch+cpu`).
 - **Ollama:** Installing in WSL2 Ubuntu 24.04 (do not run a second Ollama instance on Windows to avoid port `11434` conflicts and duplicate weights).
 
 ### Memory budget
@@ -92,7 +92,7 @@ Observed on this laptop (Windows):
 | Component | Where it runs | Approx. memory | Notes |
 | --- | --- | --- | --- |
 | `BAAI/bge-small-en-v1.5` (embeddings) | CPU (SentenceTransformers) | ~130 MB RAM | Fast on CPU; no VRAM cost |
-| `BAAI/bge-reranker-large` (reranker) | CPU (CrossEncoder) | ~2.2 GB RAM | Keeping on CPU protects VRAM; optionally switch to `BAAI/bge-reranker-base` later for lower latency |
+| `BAAI/bge-reranker-large` (reranker) | GPU (FP16, `batch_size=8`) | ~1.5 GB VRAM | Cuts rerank latency dramatically while coexisting with `qwen3:4b` (`3.2 GB`); auto-falls back to CPU if CUDA unavailable. Set `RERANKER_DEVICE=cpu` in `.env` if tight during heavy vision ingestion |
 | `qwen3:4b` (default Q4 text model) | GPU (Ollama) | ~2.5–3.2 GB VRAM (with KV cache) | Fits cleanly with ~8K context on 6 GB |
 | `qwen2.5:3b` (lighter text alternative) | GPU (Ollama) | ~1.9–2.5 GB VRAM | Non-thinking, slightly faster |
 | `qwen2.5vl:3b` (vision model) | GPU (Ollama) | ~3.2–4.0 GB VRAM | Loaded only during image/visual ingestion |
@@ -320,9 +320,11 @@ REFLECTION_MAX_TOKENS: int = 2048
 MEMORY_SUMMARY_MAX_TOKENS: int = 1500
 MEMORY_ENTITY_MAX_TOKENS: int = 1500
 
-# Local embedding & reranker device placement (keep on CPU so Ollama owns the 6 GB VRAM)
+# Local embedding & reranker device placement (embeddings on CPU; reranker on GPU in FP16)
 EMBEDDING_DEVICE: str = "cpu"
-RERANKER_DEVICE: str = "cpu"
+RERANKER_DEVICE: str = "cuda"
+RERANKER_FP16: bool = True
+RERANKER_BATCH_SIZE: int = 8
 
 # Vision LLM (used by MarkItDown + smart PDF page renderer during ingestion)
 VISION_ENABLED: bool = True
@@ -472,7 +474,7 @@ class ReflectionOutput(BaseModel):
 
 | Risk | Mitigation |
 | --- | --- |
-| **6 GB VRAM thrashing between text & vision models** | `OLLAMA_MAX_LOADED_MODELS=1` + `OLLAMA_NUM_PARALLEL=1` + `OLLAMA_FLASH_ATTENTION=1` + `EMBEDDING_DEVICE=cpu` + `RERANKER_DEVICE=cpu`. |
+| **6 GB VRAM thrashing between text, vision & reranker** | `OLLAMA_MAX_LOADED_MODELS=1` + `OLLAMA_NUM_PARALLEL=1` + `OLLAMA_FLASH_ATTENTION=1` + `EMBEDDING_DEVICE=cpu` + `RERANKER_FP16=True` + `RERANKER_BATCH_SIZE=8` (~1.5 GB reranker + ~3.2 GB `qwen3:4b` ≈ 4.7 GB). Set `RERANKER_DEVICE=cpu` in `.env` if `qwen2.5vl:3b` runs tight during ingestion. |
 | **`qwen3:4b` leaks `<think>...</think>` or overflows `max_tokens`** | `strip_thinking()` strips thinking tags; `REFLECTION_DISABLE_THINKING=True` keeps reflection fast & deterministic; `STRUCTURED_DISABLE_THINKING_ON_TRUNCATION=True` auto-retries with `reasoning_effort="none"` if a thinking call truncates. |
 | **Small local models emit fenced or prose-wrapped JSON** | 3-tier `structured_completion()` (`json_schema` → `json_object` → plain prompt nudge) + `extract_json_object()` + Pydantic validation + explicit warning logs. |
 | **Contradictory reflection flags** (`supported=True, retrieve_again=True`) | Post-validation in `reflection.py` forces `retrieve_again=False` and `new_query=""` when `supported=True`. |
@@ -509,7 +511,12 @@ class ReflectionOutput(BaseModel):
 | **Grounding verdict** | Parse fail / rejected figure | **`Grounded (95%)`** on Iteration 1 |
 | **Cloud API calls** | Groq API | **0** |
 
-> **Future optimization note (not changed on this branch):** Keeping `BAAI/bge-reranker-large` on CPU accounts for `13.4 s` of the `49.9 s` total; swapping to `BAAI/bge-reranker-base` later would further reduce latency.
+> **Update (post-benchmark, measured live on RTX 3050 6 GB):**
+> - **GPU FP16 reranker:** `RERANKER_DEVICE="cuda"`, `RERANKER_FP16=True`, `RERANKER_BATCH_SIZE=8` (safe CPU fallback when CUDA is unavailable; model remains `BAAI/bge-reranker-large`). Rerank dropped `13,369 ms` (CPU) → **`1,447 ms` cold** / **`374–420 ms` warm** (**33–36× faster**).
+> - **Co-resident VRAM (`nvidia-smi`):** **`5,096 MiB / 6,144 MiB`** (`llama-server` running `qwen3:4b` + `python3.12` running `bge-reranker-large` FP16, ~1 GiB headroom, `qwen3:4b` at ~46 tok/s). Set `RERANKER_DEVICE=cpu` in `.env` if `qwen2.5vl:3b` runs tight during heavy PDF vision ingestion.
+> - **Pre-generation query-rewrite gate + bibliography filter:** On Turn-1 `"explain the methodology please"` (zero memory), Iteration 1 scored `0.003` (`< 0.050`), skipped the wasted `40.9 s` draft, filtered bibliography/copyright chunks, rewrote in `3.8 s`, and pulled **all top-5 chunks ≥ `0.95`** (`0.992` top, including both Fig. 2 visual chunks) in `397 ms` — total **`87.3 s` → `45.6 s`** with chat thinking still **ON**.
+> - **Memory fix (`memory.py`):** Added `MEMORY_DISABLE_THINKING=True`, `MAX_MEMORY_ANSWER_CHARS=800`, tighter token budgets (`500`/`700`), and scalar ID captures (`session_id`, `chat_hist_id`) to eliminate Turn-3 `MissingGreenlet` crashes and token-repeat loops.
+> - **SSE streaming, PDF spacing fix, tests & cleanup:** Added `POST /api/chat/stream` with live stage/thinking/token streaming in `ChatPage.tsx`, PDFium two-column spacing + shadow-glyph fallback in `ingestion.py`, formal test suite (`backend/tests/test_pipeline.py`), benchmark CLI (`backend/scripts/benchmark_rag.py`), updated `README.md`, and removed unused `groq` from `backend/pyproject.toml`.
 
 ---
 

@@ -1,13 +1,14 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  chat,
+  streamChat,
   getDatasets,
   getDatasetSessions,
   createSession,
   deleteSession,
   renameSession,
   getSessionMessages,
+  type ChatStreamEvent,
   type ChunkData,
   type DatasetSummary,
   type ReflectionData,
@@ -20,6 +21,8 @@ interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   isLoading?: boolean;
+  statusMessage?: string;
+  thinkingText?: string;
   sources?: ChunkData[];
   reflections?: ReflectionData[] | null;
 }
@@ -34,9 +37,17 @@ export default function ChatPage() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
+  const [isStreaming, setIsStreaming] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const initializedDatasetRef = useRef<number | undefined>(undefined);
+  const streamAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      streamAbortRef.current?.abort();
+    };
+  }, []);
 
   // Fetch Datasets
   const { data: datasets } = useQuery({ queryKey: ['datasets'], queryFn: getDatasets });
@@ -126,6 +137,7 @@ export default function ChatPage() {
   const newChatMutation = useMutation({
     mutationFn: (datasetId: number) => createSession(datasetId),
     onSuccess: (newSess) => {
+      streamAbortRef.current?.abort();
       queryClient.invalidateQueries({ queryKey: ['sessions', selectedDataset] });
       setActiveSessionId(newSess.id);
       setMessages([]);
@@ -163,42 +175,95 @@ export default function ChatPage() {
     }
   });
 
-  // Chat mutation
-  const chatMutation = useMutation({
-    mutationFn: (query: string) => chat(query, selectedDataset, activeSessionId),
-    onSuccess: (data) => {
-      setActiveSessionId(data.session_id);
-      // Refresh session list so updated title & turn count appear in sidebar
-      queryClient.invalidateQueries({ queryKey: ['sessions', selectedDataset] });
-      
+  // Stream chat over SSE
+  const runStreamChat = async (query: string) => {
+    streamAbortRef.current?.abort();
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+    setIsStreaming(true);
+
+    const updateLastMessage = (updater: (msg: ChatMessage) => ChatMessage) => {
       setMessages(prev => {
-        const newMsgs = [...prev];
-        const lastMsg = newMsgs[newMsgs.length - 1];
-        if (lastMsg?.isLoading) {
-          newMsgs[newMsgs.length - 1] = {
-            ...lastMsg,
-            isLoading: false,
-            content: data.answer,
-            sources: data.sources,
-            reflections: data.reflections,
-          };
-        }
-        setSelectedMessageIdx(newMsgs.length - 1);
-        return newMsgs;
+        if (prev.length === 0) return prev;
+        const copy = [...prev];
+        copy[copy.length - 1] = updater(copy[copy.length - 1]);
+        return copy;
       });
-    },
-    onError: () => {
-      setMessages(prev => {
-        const newMsgs = [...prev];
-        const lastMsg = newMsgs[newMsgs.length - 1];
-        if (lastMsg.isLoading) {
-          lastMsg.isLoading = false;
-          lastMsg.content = "Sorry, an error occurred while generating the response.";
-        }
-        return newMsgs;
-      });
+    };
+
+    try {
+      await streamChat(
+        query,
+        selectedDataset,
+        activeSessionId,
+        (event: ChatStreamEvent) => {
+          if (event.type === 'meta') {
+            setActiveSessionId(event.session_id);
+          } else if (event.type === 'status') {
+            updateLastMessage(msg => ({ ...msg, statusMessage: event.message }));
+          } else if (event.type === 'rewrite') {
+            updateLastMessage(msg => ({
+              ...msg,
+              statusMessage: `Rewrote query: "${event.new_query.slice(0, 80)}${event.new_query.length > 80 ? '...' : ''}"`,
+            }));
+          } else if (event.type === 'thinking') {
+            updateLastMessage(msg => ({
+              ...msg,
+              thinkingText: (msg.thinkingText || '') + event.delta,
+              statusMessage: msg.content ? msg.statusMessage : 'Reasoning...',
+            }));
+          } else if (event.type === 'token_reset') {
+            updateLastMessage(msg => ({ ...msg, content: '', thinkingText: '' }));
+          } else if (event.type === 'token') {
+            updateLastMessage(msg => ({
+              ...msg,
+              content: msg.content + event.delta,
+              statusMessage: 'Generating answer...',
+            }));
+          } else if (event.type === 'done') {
+            setActiveSessionId(event.session_id);
+            queryClient.invalidateQueries({ queryKey: ['sessions', selectedDataset] });
+            setMessages(prev => {
+              const copy = [...prev];
+              if (copy.length > 0) {
+                copy[copy.length - 1] = {
+                  role: 'assistant',
+                  isLoading: false,
+                  content: event.answer,
+                  sources: event.sources,
+                  reflections: event.reflections,
+                };
+                setSelectedMessageIdx(copy.length - 1);
+              }
+              return copy;
+            });
+          } else if (event.type === 'error') {
+            updateLastMessage(msg => ({
+              ...msg,
+              isLoading: false,
+              statusMessage: undefined,
+              content: msg.content || `Error: ${event.detail}`,
+            }));
+          }
+        },
+        controller.signal
+      );
+    } catch (err) {
+      if ((err as Error)?.name !== 'AbortError') {
+        updateLastMessage(msg => ({
+          ...msg,
+          isLoading: false,
+          statusMessage: undefined,
+          content: msg.content || 'Sorry, an error occurred while generating the response.',
+        }));
+      }
+    } finally {
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+        setIsStreaming(false);
+      }
     }
-  });
+  };
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -206,19 +271,21 @@ export default function ChatPage() {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!input.trim() || !selectedDataset) return;
+    if (!input.trim() || !selectedDataset || isStreaming) return;
 
+    const queryText = input;
     setMessages(prev => [
       ...prev,
-      { role: 'user', content: input },
-      { role: 'assistant', content: '', isLoading: true }
+      { role: 'user', content: queryText },
+      { role: 'assistant', content: '', isLoading: true, statusMessage: 'Retrieving context...' }
     ]);
-    chatMutation.mutate(input);
     setInput('');
+    void runStreamChat(queryText);
   };
 
   const handleSelectSession = async (sessId: string) => {
     if (editingSessionId === sessId) return;
+    streamAbortRef.current?.abort();
     setActiveSessionId(sessId);
     setSelectedMessageIdx(null);
     await loadSessionMessages(sessId);
@@ -427,9 +494,26 @@ export default function ChatPage() {
                   onClick={() => msg.role === 'assistant' && setSelectedMessageIdx(idx)}
                   >
                     {msg.isLoading ? (
-                      <div className="flex items-center gap-2 text-emerald-600 font-medium">
-                        <BrainCircuit className="w-5 h-5 animate-pulse" />
-                        Thinking & Reflecting...
+                      <div className="space-y-2">
+                        <div className="flex items-center gap-2 text-emerald-600 font-medium text-xs">
+                          <BrainCircuit className="w-4 h-4 animate-pulse shrink-0" />
+                          <span>{msg.statusMessage || 'Thinking & Reflecting...'}</span>
+                        </div>
+                        {msg.thinkingText && !msg.content && (
+                          <details className="text-xs text-slate-500 bg-slate-50/80 border border-slate-200/70 rounded-lg px-3 py-2">
+                            <summary className="cursor-pointer font-medium text-slate-600 select-none">
+                              Live reasoning ({msg.thinkingText.length} chars)
+                            </summary>
+                            <p className="mt-1.5 whitespace-pre-wrap max-h-40 overflow-y-auto custom-scrollbar font-mono text-[11px] leading-relaxed">
+                              {msg.thinkingText}
+                            </p>
+                          </details>
+                        )}
+                        {msg.content && (
+                          <div className="prose prose-slate prose-sm max-w-none">
+                            <ReactMarkdown>{msg.content}</ReactMarkdown>
+                          </div>
+                        )}
                       </div>
                     ) : (
                       <div className="prose prose-slate prose-sm max-w-none">
@@ -467,12 +551,12 @@ export default function ChatPage() {
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 placeholder={selectedDataset ? "Ask about your documents..." : "Select a dataset first..."}
-                disabled={chatMutation.isPending || !selectedDataset}
+                disabled={isStreaming || !selectedDataset}
                 className="flex-1 rounded-xl border border-slate-200 bg-white/80 px-4 py-3 outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all shadow-inner disabled:opacity-50"
               />
               <button 
                 type="submit" 
-                disabled={chatMutation.isPending || !input.trim() || !selectedDataset}
+                disabled={isStreaming || !input.trim() || !selectedDataset}
                 className="bg-slate-900 text-white p-3 rounded-xl hover:bg-slate-800 transition-all shadow-md disabled:opacity-50 flex items-center justify-center w-12"
               >
                 <Send className="w-5 h-5" />

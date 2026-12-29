@@ -157,6 +157,73 @@ export const chat = async (query: string, datasetId?: number, sessionId?: string
   return res.data;
 };
 
+export type ChatStreamEvent =
+  | { type: 'meta'; session_id: string }
+  | { type: 'status'; stage: string; iteration: number; message: string }
+  | { type: 'rewrite'; iteration: number; new_query: string; top_score: number; reason: string }
+  | { type: 'thinking'; delta: string }
+  | { type: 'token_reset' }
+  | { type: 'token'; delta: string }
+  | {
+      type: 'done';
+      session_id: string;
+      answer: string;
+      sources: ChunkData[];
+      reflections: ReflectionData[];
+      chat_id: number;
+    }
+  | { type: 'error'; detail: string };
+
+export const streamChat = async (
+  query: string,
+  datasetId: number | undefined,
+  sessionId: string | undefined,
+  onEvent: (event: ChatStreamEvent) => void,
+  signal?: AbortSignal
+): Promise<void> => {
+  const response = await fetch(`${API_URL}/chat/stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      query,
+      dataset_id: datasetId,
+      session_id: sessionId,
+    }),
+    signal,
+  });
+
+  if (!response.ok || !response.body) {
+    throw new Error(`Stream request failed (${response.status})`);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const parts = buffer.split(/\r?\n\r?\n/);
+    buffer = parts.pop() || '';
+
+    for (const part of parts) {
+      const dataLines = part
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trimStart());
+      if (dataLines.length === 0) continue;
+      const jsonStr = dataLines.join('\n');
+      try {
+        onEvent(JSON.parse(jsonStr) as ChatStreamEvent);
+      } catch {
+        // Ignore malformed SSE frames
+      }
+    }
+  }
+};
+
 export const getStats = async () => {
   const res = await api.get('/stats');
   return res.data;

@@ -2,7 +2,7 @@ import json
 import logging
 import re
 import time
-from typing import Any, Optional, Type, TypeVar
+from typing import Any, AsyncIterator, Optional, Type, TypeVar
 
 import httpx
 from openai import (
@@ -336,6 +336,158 @@ async def chat_completion(
             "before producing a usable answer."
         )
     return final_text
+
+
+class _InlineThinkSplitter:
+    """Incrementally splits inline <think>...</think> blocks across streamed chunks."""
+
+    _OPEN = "<think>"
+    _CLOSE = "</think>"
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._in_think = False
+
+    def feed(self, text: str) -> list[tuple[str, str]]:
+        self._buf += text
+        out: list[tuple[str, str]] = []
+        while self._buf:
+            tag = self._CLOSE if self._in_think else self._OPEN
+            kind = "thinking" if self._in_think else "content"
+            idx = self._buf.lower().find(tag)
+            if idx != -1:
+                if idx > 0:
+                    out.append((kind, self._buf[:idx]))
+                self._buf = self._buf[idx + len(tag):]
+                self._in_think = not self._in_think
+                continue
+
+            # Hold back any trailing suffix that could be a partial tag prefix
+            max_prefix = min(len(tag) - 1, len(self._buf))
+            hold = 0
+            lower_buf = self._buf.lower()
+            for k in range(max_prefix, 0, -1):
+                if tag.startswith(lower_buf[-k:]):
+                    hold = k
+                    break
+
+            emit_end = len(self._buf) - hold
+            if emit_end > 0:
+                out.append((kind, self._buf[:emit_end]))
+                self._buf = self._buf[emit_end:]
+            break
+        return out
+
+    def flush(self) -> list[tuple[str, str]]:
+        if not self._buf:
+            return []
+        kind = "thinking" if self._in_think else "content"
+        rest, self._buf = self._buf, ""
+        return [(kind, rest)]
+
+
+async def stream_chat_completion(
+    messages: list[dict[str, Any]],
+    *,
+    model: Optional[str] = None,
+    temperature: Optional[float] = None,
+    max_tokens: Optional[int] = None,
+    disable_thinking: Optional[bool] = None,
+) -> AsyncIterator[tuple[str, str]]:
+    """Stream (kind, delta) tuples where kind is 'thinking' or 'content'."""
+    client = get_async_llm_client()
+    thinking_already_disabled = settings.LLM_DISABLE_THINKING if disable_thinking is None else disable_thinking
+
+    for attempt in range(2):
+        use_disable = disable_thinking if attempt == 0 else True
+        kwargs = _build_request_kwargs(
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            disable_thinking=use_disable,
+        )
+        kwargs["stream"] = True
+
+        t0 = time.perf_counter()
+        content_chars = 0
+        reasoning_chars = 0
+        finish_reason: Optional[str] = None
+        splitter = _InlineThinkSplitter()
+        tag = "chat:stream" if attempt == 0 else "chat:stream_no_think_retry"
+
+        stream = await _create_completion(client, kwargs)
+        try:
+            async for chunk in stream:
+                if not chunk.choices:
+                    continue
+                choice = chunk.choices[0]
+                if getattr(choice, "finish_reason", None):
+                    finish_reason = choice.finish_reason
+                delta = choice.delta
+                if delta is None:
+                    continue
+
+                reasoning_delta = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+                if reasoning_delta:
+                    text = str(reasoning_delta)
+                    reasoning_chars += len(text)
+                    yield ("thinking", text)
+
+                content_delta = getattr(delta, "content", None)
+                if content_delta:
+                    for kind, piece in splitter.feed(str(content_delta)):
+                        if not piece:
+                            continue
+                        if kind == "thinking":
+                            reasoning_chars += len(piece)
+                        else:
+                            content_chars += len(piece)
+                        yield (kind, piece)
+
+            for kind, piece in splitter.flush():
+                if not piece:
+                    continue
+                if kind == "thinking":
+                    reasoning_chars += len(piece)
+                else:
+                    content_chars += len(piece)
+                yield (kind, piece)
+        except (APIConnectionError, APITimeoutError) as exc:
+            raise RuntimeError(
+                f"Lost connection to LLM server at {settings.LLM_BASE_URL} "
+                f"while streaming model '{kwargs['model']}'."
+            ) from exc
+
+        logger.info(
+            "[LLM:%s] model=%s | %.0fms | finish=%s | content=%dch | reasoning=%dch",
+            tag,
+            kwargs["model"],
+            (time.perf_counter() - t0) * 1000,
+            finish_reason,
+            content_chars,
+            reasoning_chars,
+        )
+
+        if (
+            attempt == 0
+            and finish_reason == "length"
+            and content_chars == 0
+            and reasoning_chars > 0
+            and settings.STRUCTURED_DISABLE_THINKING_ON_TRUNCATION
+            and not thinking_already_disabled
+        ):
+            logger.warning(
+                "Streamed thinking exhausted max_tokens with no content; retrying with reasoning_effort='none'."
+            )
+            continue
+
+        if finish_reason == "length" and content_chars == 0:
+            raise RuntimeError(
+                f"LLM stream from model '{kwargs['model']}' was truncated at max_tokens "
+                "before producing a usable answer."
+            )
+        break
 
 
 async def structured_completion(

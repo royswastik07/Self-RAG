@@ -415,19 +415,142 @@ def _split_document_into_chunks(
     return chunks
 
 
+_SHADOW_GLYPH_RE = re.compile(r"(.)\1(.)\2(.)\3")
+_PROSE_SPACE_RATIO_THRESHOLD = 0.11
+
+
+def _text_space_ratio(text: str) -> float:
+    """Measure spaces per char on non-table prose lines to detect collapsed PDF word spacing."""
+    prose_lines = [
+        line.strip()
+        for line in (text or "").splitlines()
+        if line.strip() and not line.lstrip().startswith("|") and not set(line.strip()) <= set("-| :")
+    ]
+    prose = " ".join(prose_lines)
+    if len(prose) < 40:
+        return 1.0
+    return prose.count(" ") / len(prose)
+
+
+def _has_shadow_glyph_noise(text: str) -> bool:
+    """Detect fake-bold doubled glyphs common in Elsevier/IEEE PDFs (e.g. 'TTaabb', '©©2200')."""
+    sample = (text or "")[:12000]
+    matches = _SHADOW_GLYPH_RE.findall(sample)
+    # Require several distinct non-space/non-dash triples to avoid matching table borders or ellipses
+    real_triples = [
+        m for m in matches if all(ch not in " \t\r\n-_=.|*" for ch in m)
+    ]
+    return len(real_triples) >= 2
+
+
+def _normalize_pdf_text(text: str) -> str:
+    """Normalize line endings, collapse consecutive duplicate lines, and compact blank lines."""
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    out_lines: list[str] = []
+    prev_non_empty: str | None = None
+    blank_run = 0
+
+    for line in normalized.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            blank_run += 1
+            if blank_run <= 2:
+                out_lines.append("")
+            continue
+        blank_run = 0
+        if stripped == prev_non_empty and len(stripped) > 20:
+            continue
+        out_lines.append(line.rstrip())
+        prev_non_empty = stripped
+
+    return "\n".join(out_lines).strip()
+
+
+def _extract_pdf_text_pdfium(file_path: str) -> str:
+    """Extract PDF text using PDFium (stronger two-column spacing than pdfplumber/pdfminer)."""
+    pages_text: list[str] = []
+    pdf_doc = None
+    try:
+        with _PDFIUM_LOCK:
+            pdf_doc = pdfium.PdfDocument(file_path)
+            page_count = len(pdf_doc)
+        for page_idx in range(page_count):
+            with _PDFIUM_LOCK:
+                page = pdf_doc[page_idx]
+                textpage = None
+                try:
+                    textpage = page.get_textpage()
+                    page_text = textpage.get_text_range() or ""
+                finally:
+                    if textpage is not None:
+                        textpage.close()
+                    page.close()
+            cleaned = page_text.strip()
+            if cleaned:
+                pages_text.append(cleaned)
+    finally:
+        if pdf_doc is not None:
+            with _PDFIUM_LOCK:
+                pdf_doc.close()
+    return "\n\n".join(pages_text).strip()
+
+
+def _extract_pdf_text_clean(file_path: str) -> str:
+    """Extract PDF text via MarkItDown, switching to PDFium when academic two-column spacing degrades."""
+    text_converter = _build_md_converter(use_vision=False)
+    result = text_converter.convert(file_path)
+    md_text = (result.text_content or "").strip()
+
+    md_ratio = _text_space_ratio(md_text)
+    md_shadow = _has_shadow_glyph_noise(md_text)
+    if md_ratio >= _PROSE_SPACE_RATIO_THRESHOLD and not md_shadow:
+        return _normalize_pdf_text(md_text)
+
+    try:
+        pdfium_text = _extract_pdf_text_pdfium(file_path)
+    except Exception as exc:
+        logger.warning("[PDF-Text] PDFium fallback failed for '%s': %s", file_path, exc)
+        return _normalize_pdf_text(md_text)
+
+    pdfium_ratio = _text_space_ratio(pdfium_text)
+    pdfium_shadow = _has_shadow_glyph_noise(pdfium_text)
+    use_pdfium = bool(pdfium_text) and (
+        pdfium_ratio > md_ratio + 0.015 or (md_shadow and not pdfium_shadow and pdfium_ratio >= md_ratio)
+    )
+
+    if use_pdfium:
+        logger.info(
+            "[PDF-Text] Using PDFium for '%s' (md_space=%.3f -> pdfium_space=%.3f | shadow=%s -> %s).",
+            file_path,
+            md_ratio,
+            pdfium_ratio,
+            md_shadow,
+            pdfium_shadow,
+        )
+        return _normalize_pdf_text(pdfium_text)
+
+    logger.info(
+        "[PDF-Text] Keeping MarkItDown for '%s' (md_space=%.3f | pdfium_space=%.3f | shadow=%s).",
+        file_path,
+        md_ratio,
+        pdfium_ratio,
+        md_shadow,
+    )
+    return _normalize_pdf_text(md_text)
+
+
 def _convert_with_vision_retry(file_path: str, file_type: str) -> str:
     """Convert a file using MarkItDown with vision retries and text-only fallback.
 
-    - PDFs: MarkItDown extracts text/tables; smart page rendering adds Vision LLM
-      descriptions for pages containing images, captions, or vector diagrams.
+    - PDFs: MarkItDown extracts text/tables (with PDFium fallback for squished two-column
+      academic layouts); smart page rendering adds Vision LLM descriptions for pages
+      containing images, captions, or vector diagrams.
     - Standalone images: retry up to VISION_MAX_RETRIES times, then raise an error.
     - Other documents: warn, retry up to VISION_MAX_RETRIES times, then fall back to
       text-only MarkItDown extraction so the upload still succeeds.
     """
     if file_type == "application/pdf":
-        text_converter = _build_md_converter(use_vision=False)
-        result = text_converter.convert(file_path)
-        base_text = result.text_content.strip()
+        base_text = _extract_pdf_text_clean(file_path)
         visual_text = _extract_pdf_visual_descriptions(file_path)
         return (base_text + visual_text).strip()
 

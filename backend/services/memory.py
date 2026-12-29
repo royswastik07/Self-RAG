@@ -13,6 +13,7 @@ from services.llm_client import chat_completion, extract_json_object
 logger = logging.getLogger(__name__)
 
 SUMMARIZE_EVERY_N_TURNS = 3
+MAX_MEMORY_ANSWER_CHARS = 800  # Prevent huge multi-page essays from bloating summary/entity prompts
 
 
 async def create_session(dataset_id: int, db: AsyncSession, title: str = "New Conversation") -> Session:
@@ -153,24 +154,26 @@ async def save_message(session: Session, user_query: str, final_answer: str, db:
 
 async def update_memory(session: Session, db: AsyncSession):
     """Increment turn count and trigger summarization every N turns."""
+    # Capture scalar ID before commit/rollback so async error logging never triggers MissingGreenlet.
+    session_id = session.id
     session.turn_count = (session.turn_count or 0) + 1
     await db.commit()
 
     if session.turn_count % SUMMARIZE_EVERY_N_TURNS == 0:
         logger.info(
             "[Memory] Triggering rolling summary update for session=%s (turn=%d).",
-            session.id,
+            session_id,
             session.turn_count,
         )
         try:
             await _run_summarizer(session, db)
         except Exception:
             await db.rollback()
-            logger.exception("Failed to update conversation memory for session %s", session.id)
+            logger.exception("Failed to update conversation memory for session %s", session_id)
     else:
         logger.debug(
             "[Memory] Session=%s turn=%d (next summary at turn %d).",
-            session.id,
+            session_id,
             session.turn_count,
             ((session.turn_count // SUMMARIZE_EVERY_N_TURNS) + 1) * SUMMARIZE_EVERY_N_TURNS,
         )
@@ -178,9 +181,10 @@ async def update_memory(session: Session, db: AsyncSession):
 
 async def _run_summarizer(session: Session, db: AsyncSession):
     """Run the LLM summarizer + entity extractor to compress conversation memory."""
+    session_id = session.id
     result = await db.execute(
         select(ChatHistory)
-        .where(ChatHistory.session_id == session.id)
+        .where(ChatHistory.session_id == session_id)
         .order_by(ChatHistory.created_at.desc())
         .limit(SUMMARIZE_EVERY_N_TURNS)
     )
@@ -189,7 +193,8 @@ async def _run_summarizer(session: Session, db: AsyncSession):
         return
 
     raw_exchanges = "\n".join([
-        f"User: {m.user_query}\nAI: {m.final_answer}"
+        f"User: {m.user_query}\nAI: {(m.final_answer or '')[:MAX_MEMORY_ANSWER_CHARS]}"
+        + ("..." if len(m.final_answer or "") > MAX_MEMORY_ANSWER_CHARS else "")
         for m in recent_messages
     ])
     current_summary = session.rolling_summary or "None yet."
@@ -216,11 +221,12 @@ Updated summary (200 words max):"""
         model=settings.LLM_MODEL,
         temperature=0.0,
         max_tokens=settings.MEMORY_SUMMARY_MAX_TOKENS,
+        disable_thinking=settings.MEMORY_DISABLE_THINKING,
     )
     if not new_summary.strip():
         logger.warning(
             "Empty rolling summary returned for session %s; keeping previous summary.",
-            session.id,
+            session_id,
         )
         new_summary = session.rolling_summary
 
@@ -250,6 +256,7 @@ Updated JSON:"""
         temperature=0.0,
         max_tokens=settings.MEMORY_ENTITY_MAX_TOKENS,
         response_format={"type": "json_object"},
+        disable_thinking=settings.MEMORY_DISABLE_THINKING,
     )
 
     try:
@@ -260,7 +267,7 @@ Updated JSON:"""
     except ValueError as exc:
         logger.warning(
             "Entity extraction JSON parse failed for session %s; keeping previous entities. Error: %s",
-            session.id,
+            session_id,
             exc,
         )
         new_entities = current_entities
@@ -275,7 +282,7 @@ Updated JSON:"""
         entity_count = -1
     logger.info(
         "[Memory] Updated session=%s | summary=%dch | entities=%d",
-        session.id,
+        session_id,
         len(new_summary or ""),
         entity_count,
     )

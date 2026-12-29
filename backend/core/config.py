@@ -18,9 +18,13 @@ class Settings(BaseSettings):
     EMBEDDING_MODEL: str = "text-embedding-3-large"
 
     # Local embeddings & reranker device placement
-    # Keep on CPU by default so Ollama gets the full GPU VRAM (e.g. 6 GB RTX 3050).
+    # Keep embeddings on CPU (tiny, fast). Run reranker on GPU in FP16 (~1.5 GB VRAM)
+    # to cut rerank latency dramatically while fitting alongside qwen3:4b (3.2 GB) on 6 GB VRAM.
+    # Falls back to CPU automatically if CUDA is unavailable (e.g. CPU-only PyTorch).
     EMBEDDING_DEVICE: str = "cpu"
-    RERANKER_DEVICE: str = "cpu"
+    RERANKER_DEVICE: str = "cuda"
+    RERANKER_FP16: bool = True
+    RERANKER_BATCH_SIZE: int = 8
 
     # LLM Provider (OpenAI-compatible: Ollama local, vLLM, Hugging Face TGI, or Groq)
     LLM_BASE_URL: str = "http://localhost:11434/v1"
@@ -29,11 +33,12 @@ class Settings(BaseSettings):
     LLM_TIMEOUT_SECONDS: float = 180.0
     LLM_DISABLE_THINKING: bool = False  # False keeps Qwen3 thinking enabled for chat answers
     REFLECTION_DISABLE_THINKING: bool = True  # Keep reflection JSON fast & avoid 8K-char reasoning loops
+    MEMORY_DISABLE_THINKING: bool = True  # Keep turn-3 summary/entity extraction fast & avoid truncation/repeat loops
     STRUCTURED_DISABLE_THINKING_ON_TRUNCATION: bool = True  # Retry without thinking if JSON call overflows max_tokens
     LLM_MAX_TOKENS: int = 3072
     REFLECTION_MAX_TOKENS: int = 2048
-    MEMORY_SUMMARY_MAX_TOKENS: int = 1500
-    MEMORY_ENTITY_MAX_TOKENS: int = 1500
+    MEMORY_SUMMARY_MAX_TOKENS: int = 500
+    MEMORY_ENTITY_MAX_TOKENS: int = 700
 
     # Vision LLM (used by MarkItDown during document ingestion)
     VISION_ENABLED: bool = True
@@ -60,6 +65,8 @@ class Settings(BaseSettings):
     TOP_K_RETRIEVAL: int = 20
     TOP_K_RERANK: int = 5
     MAX_REFLECTION_ITERATIONS: int = 2
+    PRE_GEN_REWRITE_ENABLED: bool = True
+    PRE_GEN_MIN_RERANK_SCORE: float = 0.05
     LLM_TEMPERATURE: float = 0.0
 
 

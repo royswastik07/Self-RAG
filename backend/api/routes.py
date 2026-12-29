@@ -1,11 +1,13 @@
 import logging
 import os
+import re
 import time
 import uuid
 import shutil
 import json
 from typing import List
 from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException, BackgroundTasks
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 from sqlalchemy.orm import selectinload
@@ -28,6 +30,10 @@ from core.config import settings
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+_BIB_PREVIEW_RE = re.compile(
+    r"\[\d+\]\s+[A-Z][a-zA-Z]+,|creativecommons\.org|CCBY-NC-ND|All\s+rights\s+reserved",
+    re.I,
+)
 
 @router.post("/datasets", response_model=DatasetResponse)
 async def create_dataset(dataset: DatasetCreate, db: AsyncSession = Depends(get_db)):
@@ -199,6 +205,55 @@ async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
             dataset_id=request.dataset_id,
             embedding_models=embedding_models
         )
+
+        # 1b. Pre-generation rewrite gate: skip wasting a full generation pass when retrieval is weak
+        top_score = max((c.get("confidence_score", 0.0) for c in retrieved_chunks), default=0.0)
+        if (
+            settings.PRE_GEN_REWRITE_ENABLED
+            and iteration < settings.MAX_REFLECTION_ITERATIONS - 1
+            and retrieved_chunks
+            and top_score < settings.PRE_GEN_MIN_RERANK_SCORE
+        ):
+            # Prefer non-reference, non-boilerplate snippets so the rewriter doesn't latch onto cited papers.
+            useful_chunks = [c for c in retrieved_chunks if not _BIB_PREVIEW_RE.search((c.get("content") or "")[:300])]
+            preview_source = useful_chunks[:3] if useful_chunks else retrieved_chunks[:3]
+            preview = "\n".join(
+                f"- [{c.get('file_name', 'doc')}] {(c.get('content') or '')[:260]}"
+                for c in preview_source
+            )
+            try:
+                rewrite_result = await reflection_service.rewrite_query_for_retrieval(
+                    query=current_query,
+                    memory_context=memory_context,
+                    retrieved_preview=preview,
+                )
+            except RuntimeError as e:
+                raise HTTPException(status_code=503, detail=str(e))
+
+            rewritten_query = rewrite_result.get("new_query", "").strip()
+            if rewritten_query and rewritten_query.lower() != current_query.strip().lower():
+                logger.info(
+                    "[Chat] Pre-gen rewrite gate triggered (top_score=%.3f < %.3f); skipping draft generation.",
+                    top_score,
+                    settings.PRE_GEN_MIN_RERANK_SCORE,
+                )
+                reflections.append(
+                    ReflectionData(
+                        iteration=iteration + 1,
+                        retrieved_chunks=[ChunkData(**c) for c in retrieved_chunks],
+                        draft_answer=None,
+                        is_supported=False,
+                        confidence=float(top_score),
+                        retrieve_again=True,
+                        new_query=rewritten_query,
+                        reason=(
+                            f"Pre-generation rewrite (top rerank score {top_score:.3f} < "
+                            f"{settings.PRE_GEN_MIN_RERANK_SCORE:.3f}): {rewrite_result.get('reason', '')}"
+                        ).strip(),
+                    )
+                )
+                current_query = rewritten_query
+                continue
         
         context_text = "\n\n".join([f"Source: {c['file_name']}\n{c['content']}" for c in retrieved_chunks])
         
@@ -248,13 +303,16 @@ async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
 
     # Save message + update memory (triggers summarizer every N turns)
     chat_hist = await memory_service.save_message(session, request.query, final_answer, db)
+    # Capture scalar IDs before update_memory() in case a memory rollback expires ORM objects.
+    chat_hist_id = chat_hist.id
+    session_id_val = session.id
     await memory_service.update_memory(session, db)
 
     # Save reflections to DB using the request-specific ChatHistory record
     reflection_logs = []
     for r in reflections:
         db_reflection = ReflectionLog(
-            chat_id=chat_hist.id,
+            chat_id=chat_hist_id,
             iteration=r.iteration,
             retrieved_chunks=json.dumps([c.dict() for c in r.retrieved_chunks]),
             draft_answer=r.draft_answer,
@@ -270,7 +328,7 @@ async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
     await db.commit()
     logger.info(
         "[Chat] Done session=%s | iterations=%d | supported=%s | conf=%.2f | overridden=%s | total=%.0fms",
-        session.id,
+        session_id_val,
         len(reflections),
         reflections[-1].is_supported,
         reflections[-1].confidence,
@@ -278,11 +336,268 @@ async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
         (time.perf_counter() - t_chat) * 1000,
     )
     return ChatResponse(
-        session_id=session.id,
+        session_id=session_id_val,
         answer=final_answer,
         sources=reflections[-1].retrieved_chunks,
         reflections=reflections,
-        chat_id=chat_hist.id
+        chat_id=chat_hist_id
+    )
+
+
+def _sse_event(payload: dict) -> str:
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+@router.post("/chat/stream")
+async def chat_stream(request: ChatRequest, db: AsyncSession = Depends(get_db)):
+    """Stream Self-RAG progress, thinking deltas, answer tokens, and final verdict over SSE."""
+
+    async def event_generator():
+        t_chat = time.perf_counter()
+        try:
+            session = await memory_service.get_or_create_session(
+                request.dataset_id, db, session_id=request.session_id
+            )
+            session_id_val = session.id
+            yield _sse_event({"type": "meta", "session_id": session_id_val})
+            logger.info(
+                "[ChatStream] Start dataset=%s | session=%s | query=%r",
+                request.dataset_id,
+                session_id_val,
+                request.query[:120],
+            )
+
+            memory_context = await memory_service.load_memory_context(session, db)
+            models_result = await db.execute(
+                select(Document.embedding_model)
+                .where(Document.dataset_id == request.dataset_id)
+                .distinct()
+            )
+            embedding_models = [m for m in models_result.scalars().all() if m] or [
+                "BAAI/bge-small-en-v1.5"
+            ]
+
+            current_query = request.query
+            reflections: List[ReflectionData] = []
+            streamed_any_token = False
+
+            for iteration in range(settings.MAX_REFLECTION_ITERATIONS):
+                iter_num = iteration + 1
+                yield _sse_event(
+                    {
+                        "type": "status",
+                        "stage": "retrieving",
+                        "iteration": iter_num,
+                        "message": f"Retrieving context (pass {iter_num})...",
+                    }
+                )
+                logger.info(
+                    "[ChatStream] Iteration %d/%d | query=%r",
+                    iter_num,
+                    settings.MAX_REFLECTION_ITERATIONS,
+                    current_query[:120],
+                )
+
+                retrieved_chunks = await retrieval_service.retrieve_and_rerank(
+                    query=current_query,
+                    dataset_id=request.dataset_id,
+                    embedding_models=embedding_models,
+                )
+
+                top_score = max(
+                    (c.get("confidence_score", 0.0) for c in retrieved_chunks), default=0.0
+                )
+                if (
+                    settings.PRE_GEN_REWRITE_ENABLED
+                    and iteration < settings.MAX_REFLECTION_ITERATIONS - 1
+                    and retrieved_chunks
+                    and top_score < settings.PRE_GEN_MIN_RERANK_SCORE
+                ):
+                    yield _sse_event(
+                        {
+                            "type": "status",
+                            "stage": "rewriting",
+                            "iteration": iter_num,
+                            "message": f"Weak match ({top_score:.3f}) — rewriting query...",
+                        }
+                    )
+                    useful_chunks = [
+                        c
+                        for c in retrieved_chunks
+                        if not _BIB_PREVIEW_RE.search((c.get("content") or "")[:300])
+                    ]
+                    preview_source = useful_chunks[:3] if useful_chunks else retrieved_chunks[:3]
+                    preview = "\n".join(
+                        f"- [{c.get('file_name', 'doc')}] {(c.get('content') or '')[:260]}"
+                        for c in preview_source
+                    )
+                    rewrite_result = await reflection_service.rewrite_query_for_retrieval(
+                        query=current_query,
+                        memory_context=memory_context,
+                        retrieved_preview=preview,
+                    )
+                    rewritten_query = rewrite_result.get("new_query", "").strip()
+                    if rewritten_query and rewritten_query.lower() != current_query.strip().lower():
+                        logger.info(
+                            "[ChatStream] Pre-gen rewrite gate triggered (top_score=%.3f < %.3f); skipping draft.",
+                            top_score,
+                            settings.PRE_GEN_MIN_RERANK_SCORE,
+                        )
+                        reflections.append(
+                            ReflectionData(
+                                iteration=iter_num,
+                                retrieved_chunks=[ChunkData(**c) for c in retrieved_chunks],
+                                draft_answer=None,
+                                is_supported=False,
+                                confidence=float(top_score),
+                                retrieve_again=True,
+                                new_query=rewritten_query,
+                                reason=(
+                                    f"Pre-generation rewrite (top rerank score {top_score:.3f} < "
+                                    f"{settings.PRE_GEN_MIN_RERANK_SCORE:.3f}): {rewrite_result.get('reason', '')}"
+                                ).strip(),
+                            )
+                        )
+                        yield _sse_event(
+                            {
+                                "type": "rewrite",
+                                "iteration": iter_num,
+                                "new_query": rewritten_query,
+                                "top_score": float(top_score),
+                                "reason": rewrite_result.get("reason", ""),
+                            }
+                        )
+                        current_query = rewritten_query
+                        continue
+
+                context_text = "\n\n".join(
+                    [f"Source: {c['file_name']}\n{c['content']}" for c in retrieved_chunks]
+                )
+
+                if streamed_any_token:
+                    yield _sse_event({"type": "token_reset"})
+                    streamed_any_token = False
+
+                yield _sse_event(
+                    {
+                        "type": "status",
+                        "stage": "generating",
+                        "iteration": iter_num,
+                        "message": "Thinking & generating answer...",
+                    }
+                )
+
+                answer_parts: List[str] = []
+                async for kind, delta in generation_service.stream_answer(
+                    current_query, context_text, memory_context
+                ):
+                    if kind == "thinking":
+                        yield _sse_event({"type": "thinking", "delta": delta})
+                    else:
+                        streamed_any_token = True
+                        answer_parts.append(delta)
+                        yield _sse_event({"type": "token", "delta": delta})
+
+                draft_answer = "".join(answer_parts).strip()
+
+                yield _sse_event(
+                    {
+                        "type": "status",
+                        "stage": "reflecting",
+                        "iteration": iter_num,
+                        "message": "Verifying grounding...",
+                    }
+                )
+                reflection_result = await reflection_service.evaluate_and_reflect(
+                    query=current_query,
+                    context=context_text,
+                    draft_answer=draft_answer,
+                )
+
+                reflection_data = ReflectionData(
+                    iteration=iter_num,
+                    retrieved_chunks=[ChunkData(**c) for c in retrieved_chunks],
+                    draft_answer=draft_answer,
+                    is_supported=reflection_result.get("supported", False),
+                    confidence=reflection_result.get("confidence", 0.0),
+                    retrieve_again=reflection_result.get("retrieve_again", False),
+                    new_query=reflection_result.get("new_query"),
+                    reason=reflection_result.get("reason", ""),
+                )
+                reflections.append(reflection_data)
+
+                if (
+                    reflection_data.is_supported
+                    or not reflection_data.retrieve_again
+                    or iteration == settings.MAX_REFLECTION_ITERATIONS - 1
+                ):
+                    break
+
+                current_query = reflection_data.new_query or request.query
+
+            final_answer = reflections[-1].draft_answer or ""
+            overridden = False
+            if not reflections[-1].is_supported and reflections[-1].confidence < 0.5:
+                final_answer = "I could not find sufficient evidence in the uploaded documents."
+                overridden = True
+
+            yield _sse_event(
+                {
+                    "type": "status",
+                    "stage": "saving",
+                    "iteration": len(reflections),
+                    "message": "Saving conversation...",
+                }
+            )
+            chat_hist = await memory_service.save_message(session, request.query, final_answer, db)
+            chat_hist_id = chat_hist.id
+            await memory_service.update_memory(session, db)
+
+            reflection_logs = [
+                ReflectionLog(
+                    chat_id=chat_hist_id,
+                    iteration=r.iteration,
+                    retrieved_chunks=json.dumps([c.dict() for c in r.retrieved_chunks]),
+                    draft_answer=r.draft_answer,
+                    is_supported=r.is_supported,
+                    confidence=r.confidence,
+                    retrieve_again=r.retrieve_again,
+                    new_query=r.new_query,
+                    reason=r.reason,
+                )
+                for r in reflections
+            ]
+            db.add_all(reflection_logs)
+            await db.commit()
+
+            logger.info(
+                "[ChatStream] Done session=%s | iterations=%d | supported=%s | conf=%.2f | overridden=%s | total=%.0fms",
+                session_id_val,
+                len(reflections),
+                reflections[-1].is_supported,
+                reflections[-1].confidence,
+                overridden,
+                (time.perf_counter() - t_chat) * 1000,
+            )
+
+            yield _sse_event(
+                {
+                    "type": "done",
+                    "session_id": session_id_val,
+                    "answer": final_answer,
+                    "sources": [c.dict() for c in reflections[-1].retrieved_chunks],
+                    "reflections": [r.dict() for r in reflections],
+                    "chat_id": chat_hist_id,
+                }
+            )
+        except Exception as exc:
+            logger.exception("[ChatStream] Failed: %s", exc)
+            yield _sse_event({"type": "error", "detail": str(exc)})
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 
