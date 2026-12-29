@@ -19,7 +19,7 @@ dependencies = [
     "python-multipart>=0.0.32",
     "qdrant-client>=1.18.0",
     "sentence-transformers>=5.6.1",
-    "sqlalchemy>=2.0.51",
+    "sqlalchemy[asyncio]>=2.0.51",
     "unstructured>=0.24.1",
     "uvicorn>=0.51.0",
 ]

@@ -1,10 +1,20 @@
 @echo off
 echo =========================================
-echo Starting Self-RAG Environment...
+echo Starting Self-RAG Environment (Windows)...
 echo =========================================
 
 echo.
-echo Starting Docker databases (Qdrant & PostgreSQL)...
+echo Checking local Ollama LLM server (http://localhost:11434)...
+curl -fsS --max-time 3 http://localhost:11434/api/tags >nul 2>&1
+if errorlevel 1 (
+    echo [WARN] Ollama is not reachable on http://localhost:11434.
+    echo        Start Ollama in WSL2 or Windows and ensure qwen3:4b and qwen2.5vl:3b are pulled.
+) else (
+    echo [OK] Ollama is reachable.
+)
+
+echo.
+echo Starting Docker databases (Qdrant ^& PostgreSQL)...
 cd /d "%~dp0"
 call docker compose up -d
 

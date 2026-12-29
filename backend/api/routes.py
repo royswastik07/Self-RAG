@@ -1,4 +1,6 @@
+import logging
 import os
+import time
 import uuid
 import shutil
 import json
@@ -21,9 +23,11 @@ from services.reflection import reflection_service
 from services.vector_store import vector_store
 from services import memory as memory_service
 from services.observability import get_observability_data
+from services.llm_client import check_llm_health
 from core.config import settings
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 @router.post("/datasets", response_model=DatasetResponse)
 async def create_dataset(dataset: DatasetCreate, db: AsyncSession = Depends(get_db)):
@@ -88,6 +92,11 @@ async def delete_dataset(dataset_id: int, db: AsyncSession = Depends(get_db)):
     
     return {"message": "Dataset deleted successfully"}
 
+@router.get("/health/llm")
+async def llm_health():
+    """Check connectivity and model availability for the configured OpenAI-compatible LLM server."""
+    return await check_llm_health()
+
 @router.get("/observability")
 async def observability(db: AsyncSession = Depends(get_db)):
     """Full telemetry stats, mean confidence, first-pass rate, query traces, and memory status."""
@@ -143,6 +152,8 @@ async def upload_document(
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
     finally:
         if os.path.exists(file_path):
             os.remove(file_path)
@@ -157,8 +168,15 @@ async def upload_document(
 
 @router.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
+    t_chat = time.perf_counter()
     # Load or create session (uses requested session_id if provided)
     session = await memory_service.get_or_create_session(request.dataset_id, db, session_id=request.session_id)
+    logger.info(
+        "[Chat] Start dataset=%s | session=%s | query=%r",
+        request.dataset_id,
+        session.id,
+        request.query[:120],
+    )
     
     # Load memory context (summary + entities + recent messages)
     memory_context = await memory_service.load_memory_context(session, db)
@@ -174,6 +192,7 @@ async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
 
     # Self-RAG Loop
     for iteration in range(settings.MAX_REFLECTION_ITERATIONS):
+        logger.info("[Chat] Iteration %d/%d | query=%r", iteration + 1, settings.MAX_REFLECTION_ITERATIONS, current_query[:120])
         # 1. Retrieve & Rerank
         retrieved_chunks = await retrieval_service.retrieve_and_rerank(
             query=current_query, 
@@ -184,7 +203,10 @@ async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
         context_text = "\n\n".join([f"Source: {c['file_name']}\n{c['content']}" for c in retrieved_chunks])
         
         # 2. Generate Draft Answer (with memory context)
-        draft_answer = await generation_service.generate_answer(current_query, context_text, memory_context)
+        try:
+            draft_answer = await generation_service.generate_answer(current_query, context_text, memory_context)
+        except RuntimeError as e:
+            raise HTTPException(status_code=503, detail=str(e))
         
         # 3. Reflection
         reflection_result = await reflection_service.evaluate_and_reflect(
@@ -216,8 +238,20 @@ async def chat(request: ChatRequest, db: AsyncSession = Depends(get_db)):
     final_answer = reflections[-1].draft_answer
     
     # If not supported, override the answer based on grounding requirements
+    overridden = False
     if not reflections[-1].is_supported and reflections[-1].confidence < 0.5:
         final_answer = "I could not find sufficient evidence in the uploaded documents."
+        overridden = True
+
+    logger.info(
+        "[Chat] Done session=%s | iterations=%d | supported=%s | conf=%.2f | overridden=%s | total=%.0fms",
+        session.id,
+        len(reflections),
+        reflections[-1].is_supported,
+        reflections[-1].confidence,
+        overridden,
+        (time.perf_counter() - t_chat) * 1000,
+    )
 
     # Save message + update memory (triggers summarizer every N turns)
     chat_hist = await memory_service.save_message(session, request.query, final_answer, db)
