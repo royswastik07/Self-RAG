@@ -199,6 +199,26 @@ export const streamChat = async (
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let sawTerminalEvent = false;
+
+  const emitPart = (part: string) => {
+    const dataLines = part
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trimStart());
+    if (dataLines.length === 0) return;
+    const jsonStr = dataLines.join('\n');
+    let parsed: ChatStreamEvent;
+    try {
+      parsed = JSON.parse(jsonStr) as ChatStreamEvent;
+    } catch {
+      return;
+    }
+    if (parsed.type === 'done' || parsed.type === 'error') {
+      sawTerminalEvent = true;
+    }
+    onEvent(parsed);
+  };
 
   while (true) {
     const { done, value } = await reader.read();
@@ -209,18 +229,16 @@ export const streamChat = async (
     buffer = parts.pop() || '';
 
     for (const part of parts) {
-      const dataLines = part
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith('data:'))
-        .map((line) => line.slice(5).trimStart());
-      if (dataLines.length === 0) continue;
-      const jsonStr = dataLines.join('\n');
-      try {
-        onEvent(JSON.parse(jsonStr) as ChatStreamEvent);
-      } catch {
-        // Ignore malformed SSE frames
-      }
+      emitPart(part);
     }
+  }
+
+  if (buffer.trim()) {
+    emitPart(buffer);
+  }
+
+  if (!sawTerminalEvent) {
+    throw new Error('Stream ended unexpectedly before completion.');
   }
 };
 

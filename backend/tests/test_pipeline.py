@@ -8,6 +8,7 @@ Or directly without pytest installed:
 
 import asyncio
 import json
+import os
 import sys
 import types
 from pathlib import Path
@@ -22,7 +23,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from core.config import settings
+from core.config import Settings, settings
 from services import ingestion, memory
 from services.llm_client import (
     _InlineThinkSplitter,
@@ -39,18 +40,20 @@ from services.reflection import QueryRewriteOutput, ReflectionOutput, reflection
 
 
 def test_config_defaults():
-    assert settings.LLM_BASE_URL == "http://localhost:11434/v1"
-    assert settings.LLM_MODEL == "qwen3:4b"
-    assert settings.LLM_DISABLE_THINKING is False
-    assert settings.REFLECTION_DISABLE_THINKING is True
-    assert settings.MEMORY_DISABLE_THINKING is True
-    assert settings.VISION_ENABLED is True
-    assert settings.VISION_LLM_MODEL == "qwen2.5vl:3b"
-    assert settings.EMBEDDING_DEVICE == "cpu"
-    assert settings.RERANKER_DEVICE == "cuda"
-    assert settings.RERANKER_FP16 is True
-    assert settings.PRE_GEN_REWRITE_ENABLED is True
-    assert settings.VISION_MAX_RETRIES >= 1
+    with patch.dict(os.environ, {}, clear=True):
+        isolated = Settings(_env_file=None)
+    assert isolated.LLM_BASE_URL == "http://localhost:11434/v1"
+    assert isolated.LLM_MODEL == "qwen3:4b"
+    assert isolated.LLM_DISABLE_THINKING is False
+    assert isolated.REFLECTION_DISABLE_THINKING is True
+    assert isolated.MEMORY_DISABLE_THINKING is True
+    assert isolated.VISION_ENABLED is True
+    assert isolated.VISION_LLM_MODEL == "qwen2.5vl:3b"
+    assert isolated.EMBEDDING_DEVICE == "cpu"
+    assert isolated.RERANKER_DEVICE == "cuda"
+    assert isolated.RERANKER_FP16 is True
+    assert isolated.PRE_GEN_REWRITE_ENABLED is True
+    assert isolated.VISION_MAX_RETRIES >= 1
 
 
 def test_strip_thinking_and_preserves_code_blocks():
@@ -283,19 +286,59 @@ def test_chat_completion_recovery_streaming_and_health():
             except RuntimeError as exc:
                 assert "truncated at max_tokens" in str(exc)
 
-        # Streaming separates reasoning_content and inline <think> deltas cleanly
-        async def _fake_stream():
-            yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(reasoning_content="plan ", content=None), finish_reason=None)])
-            yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(reasoning_content=None, content="<think>more</think>Final "), finish_reason=None)])
-            yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(reasoning_content=None, content="answer."), finish_reason="stop")])
+        # Streaming separates reasoning_content and inline <think> deltas cleanly,
+        # and explicitly closes the provider stream when the consumer stops early.
+        stream_closed = False
 
+        class FakeAsyncStream:
+            def __init__(self, items):
+                self._items = iter(items)
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    return next(self._items)
+                except StopIteration as exc:
+                    raise StopAsyncIteration from exc
+
+            async def close(self):
+                nonlocal stream_closed
+                stream_closed = True
+
+        stream_items = [
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(reasoning_content="plan ", content=None), finish_reason=None)]),
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(reasoning_content=None, content="<think>more</think>Final "), finish_reason=None)]),
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(reasoning_content=None, content="answer."), finish_reason="stop")]),
+        ]
         fake_stream_client = SimpleNamespace(
-            chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=_fake_stream())))
+            chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=FakeAsyncStream(stream_items))))
         )
         with patch("services.llm_client.get_async_llm_client", return_value=fake_stream_client):
             collected = [item async for item in stream_chat_completion([{"role": "user", "content": "hi"}])]
         assert "".join(t for k, t in collected if k == "thinking") == "plan more"
         assert "".join(t for k, t in collected if k == "content") == "Final answer."
+        assert stream_closed is True
+
+        # Whitespace-only content before unclosed <think> on length limit triggers recovery
+        ws_trunc_items = [
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(reasoning_content=None, content="\n<think>unfinished"), finish_reason="length")]),
+        ]
+        ws_ok_items = [
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(reasoning_content=None, content="Recovered stream."), finish_reason="stop")]),
+        ]
+        fake_ws_client = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=AsyncMock(side_effect=[FakeAsyncStream(ws_trunc_items), FakeAsyncStream(ws_ok_items)])
+                )
+            )
+        )
+        with patch("services.llm_client.get_async_llm_client", return_value=fake_ws_client):
+            ws_collected = [item async for item in stream_chat_completion([{"role": "user", "content": "hi"}])]
+        assert "".join(t for k, t in ws_collected if k == "content").strip() == "Recovered stream."
+        assert fake_ws_client.chat.completions.create.await_count == 2
 
         # check_llm_health validates vision separately when same URL uses different API keys
         seen_auth_headers: list[str] = []
@@ -341,8 +384,11 @@ def test_pdf_text_spacing_and_normalization():
     assert ingestion._has_shadow_glyph_noise("TTaabbllee AA..11 ©©22002255") is True
     assert ingestion._has_shadow_glyph_noise("Normal academic prose without doubled glyphs.") is False
 
-    deduped = ingestion._normalize_pdf_text("Duplicate line over twenty chars\nDuplicate line over twenty chars\n\n\n\nNext")
-    assert deduped.count("Duplicate line over twenty chars") == 1
+    # Normalization preserves legitimate repeated rows while collapsing excessive blank lines
+    normalized = ingestion._normalize_pdf_text("Widget A 1 USD 10.00\r\nWidget A 1 USD 10.00\r\n\r\n\r\n\r\nNext")
+    assert normalized.count("Widget A 1 USD 10.00") == 2
+    assert "\r" not in normalized
+    assert "\n\n\n\n" not in normalized
 
     # _extract_pdf_text_clean switches to PDFium when MarkItDown prose spacing collapses
     fake_md = MagicMock()

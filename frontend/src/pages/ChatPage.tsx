@@ -18,11 +18,13 @@ import { Send, Bot, BrainCircuit, FileText, CheckCircle2, AlertCircle, Plus, Mes
 import ReactMarkdown from 'react-markdown';
 
 interface ChatMessage {
+  clientId?: string;
   role: 'user' | 'assistant';
   content: string;
   isLoading?: boolean;
   statusMessage?: string;
   thinkingText?: string;
+  error?: string;
   sources?: ChunkData[];
   reflections?: ReflectionData[] | null;
 }
@@ -88,6 +90,7 @@ export default function ChatPage() {
 
   // When dataset changes, reuse cached sessions query to select latest or create one
   useEffect(() => {
+    streamAbortRef.current?.abort();
     if (!selectedDataset) {
       initializedDatasetRef.current = undefined;
       setMessages([]);
@@ -160,6 +163,7 @@ export default function ChatPage() {
     onSuccess: (_, deletedId) => {
       queryClient.invalidateQueries({ queryKey: ['sessions', selectedDataset] });
       if (activeSessionId === deletedId) {
+        streamAbortRef.current?.abort();
         // If deleted active session, pick remaining or clear
         const remaining = sessions?.filter(s => s.id !== deletedId);
         if (remaining && remaining.length > 0) {
@@ -175,18 +179,28 @@ export default function ChatPage() {
     }
   });
 
-  // Stream chat over SSE
-  const runStreamChat = async (query: string) => {
+  // Stream chat over SSE, bound strictly to the originating conversation & assistant message
+  const runStreamChat = async (
+    query: string,
+    targetDatasetId: number,
+    targetSessionId: string | undefined,
+    targetMsgId: string
+  ) => {
     streamAbortRef.current?.abort();
     const controller = new AbortController();
     streamAbortRef.current = controller;
     setIsStreaming(true);
 
-    const updateLastMessage = (updater: (msg: ChatMessage) => ChatMessage) => {
+    const isStillActive = () =>
+      streamAbortRef.current === controller && !controller.signal.aborted;
+
+    const updateTargetMessage = (updater: (msg: ChatMessage) => ChatMessage) => {
+      if (!isStillActive()) return;
       setMessages(prev => {
-        if (prev.length === 0) return prev;
+        const idx = prev.findIndex(m => m.clientId === targetMsgId && m.isLoading);
+        if (idx === -1) return prev;
         const copy = [...prev];
-        copy[copy.length - 1] = updater(copy[copy.length - 1]);
+        copy[idx] = updater(copy[idx]);
         return copy;
       });
     };
@@ -194,67 +208,72 @@ export default function ChatPage() {
     try {
       await streamChat(
         query,
-        selectedDataset,
-        activeSessionId,
+        targetDatasetId,
+        targetSessionId,
         (event: ChatStreamEvent) => {
+          if (!isStillActive()) return;
           if (event.type === 'meta') {
             setActiveSessionId(event.session_id);
           } else if (event.type === 'status') {
-            updateLastMessage(msg => ({ ...msg, statusMessage: event.message }));
+            updateTargetMessage(msg => ({ ...msg, statusMessage: event.message }));
           } else if (event.type === 'rewrite') {
-            updateLastMessage(msg => ({
+            updateTargetMessage(msg => ({
               ...msg,
               statusMessage: `Rewrote query: "${event.new_query.slice(0, 80)}${event.new_query.length > 80 ? '...' : ''}"`,
             }));
           } else if (event.type === 'thinking') {
-            updateLastMessage(msg => ({
+            updateTargetMessage(msg => ({
               ...msg,
               thinkingText: (msg.thinkingText || '') + event.delta,
               statusMessage: msg.content ? msg.statusMessage : 'Reasoning...',
             }));
           } else if (event.type === 'token_reset') {
-            updateLastMessage(msg => ({ ...msg, content: '', thinkingText: '' }));
+            updateTargetMessage(msg => ({ ...msg, content: '', thinkingText: '' }));
           } else if (event.type === 'token') {
-            updateLastMessage(msg => ({
+            updateTargetMessage(msg => ({
               ...msg,
               content: msg.content + event.delta,
               statusMessage: 'Generating answer...',
             }));
           } else if (event.type === 'done') {
             setActiveSessionId(event.session_id);
-            queryClient.invalidateQueries({ queryKey: ['sessions', selectedDataset] });
+            queryClient.invalidateQueries({ queryKey: ['sessions', targetDatasetId] });
             setMessages(prev => {
+              const idx = prev.findIndex(m => m.clientId === targetMsgId && m.isLoading);
+              if (idx === -1) return prev;
               const copy = [...prev];
-              if (copy.length > 0) {
-                copy[copy.length - 1] = {
-                  role: 'assistant',
-                  isLoading: false,
-                  content: event.answer,
-                  sources: event.sources,
-                  reflections: event.reflections,
-                };
-                setSelectedMessageIdx(copy.length - 1);
-              }
+              copy[idx] = {
+                clientId: targetMsgId,
+                role: 'assistant',
+                isLoading: false,
+                content: event.answer,
+                sources: event.sources,
+                reflections: event.reflections,
+              };
+              setSelectedMessageIdx(idx);
               return copy;
             });
           } else if (event.type === 'error') {
-            updateLastMessage(msg => ({
+            updateTargetMessage(msg => ({
               ...msg,
               isLoading: false,
               statusMessage: undefined,
-              content: msg.content || `Error: ${event.detail}`,
+              error: event.detail || 'Generation failed.',
+              content: msg.content,
             }));
           }
         },
         controller.signal
       );
     } catch (err) {
-      if ((err as Error)?.name !== 'AbortError') {
-        updateLastMessage(msg => ({
+      if ((err as Error)?.name !== 'AbortError' && isStillActive()) {
+        const errMsg = (err as Error)?.message || 'An error occurred while generating the response.';
+        updateTargetMessage(msg => ({
           ...msg,
           isLoading: false,
           statusMessage: undefined,
-          content: msg.content || 'Sorry, an error occurred while generating the response.',
+          error: errMsg,
+          content: msg.content,
         }));
       }
     } finally {
@@ -274,13 +293,23 @@ export default function ChatPage() {
     if (!input.trim() || !selectedDataset || isStreaming) return;
 
     const queryText = input;
+    const targetDatasetId = selectedDataset;
+    const targetSessionId = activeSessionId;
+    const targetMsgId = `stream_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
     setMessages(prev => [
       ...prev,
       { role: 'user', content: queryText },
-      { role: 'assistant', content: '', isLoading: true, statusMessage: 'Retrieving context...' }
+      {
+        clientId: targetMsgId,
+        role: 'assistant',
+        content: '',
+        isLoading: true,
+        statusMessage: 'Retrieving context...',
+      }
     ]);
     setInput('');
-    void runStreamChat(queryText);
+    void runStreamChat(queryText, targetDatasetId, targetSessionId, targetMsgId);
   };
 
   const handleSelectSession = async (sessId: string) => {
@@ -517,7 +546,16 @@ export default function ChatPage() {
                       </div>
                     ) : (
                       <div className="prose prose-slate prose-sm max-w-none">
-                        <ReactMarkdown>{msg.content}</ReactMarkdown>
+                        {msg.content && <ReactMarkdown>{msg.content}</ReactMarkdown>}
+                        {msg.error && (
+                          <div className={`${msg.content ? 'mt-3 pt-2 border-t border-red-200/60' : ''} flex items-start gap-2 text-xs text-red-700 bg-red-50/80 border border-red-200 rounded-lg px-3 py-2`}>
+                            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-500" />
+                            <span>
+                              {msg.content ? 'Response incomplete — ' : ''}
+                              {msg.error}
+                            </span>
+                          </div>
+                        )}
                         {msg.reflections && (
                           <div className="mt-3 pt-3 border-t border-slate-200/50 flex gap-2 items-center text-xs font-medium text-slate-500">
                             {msg.reflections[msg.reflections.length - 1].is_supported ? (

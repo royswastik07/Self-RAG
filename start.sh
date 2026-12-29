@@ -31,20 +31,25 @@ fi
 source "${CONDA_BASE}/etc/profile.d/conda.sh"
 conda activate "${CONDA_ENV}"
 
-# 2. Resolve LLM_BASE_URL using the same Pydantic Settings loader & precedence as FastAPI
-#    (shell env vars > backend/.env [LF or CRLF] > config.py default)
+# 2. Check configured OpenAI-compatible LLM provider using backend's authenticated check_llm_health()
+#    (shell env vars > backend/.env [LF or CRLF] > config.py default; works for Ollama, vLLM, TGI, Groq)
 cd "${ROOT_DIR}/backend"
+LLM_HEALTH_JSON="$(python -c "import asyncio, json; from services.llm_client import check_llm_health; print(json.dumps(asyncio.run(check_llm_health(timeout_seconds=3.0))))")"
 OLLAMA_URL="$(python -c "from core.config import settings; print(settings.LLM_BASE_URL.strip().rstrip('/'))")"
-OLLAMA_HEALTH_URL="${OLLAMA_URL%/v1}/api/tags"
+LLM_REACHABLE="$(python -c "import json, sys; print('true' if json.loads(sys.argv[1]).get('reachable') else 'false')" "${LLM_HEALTH_JSON}")"
 
 echo ""
-echo "Checking Ollama at ${OLLAMA_HEALTH_URL}..."
-if curl -fsS --max-time 3 "${OLLAMA_HEALTH_URL}" >/dev/null 2>&1; then
-  echo "[OK] Ollama is reachable."
+echo "Checking LLM endpoint at ${OLLAMA_URL}/models..."
+if [[ "${LLM_REACHABLE}" == "true" ]]; then
+  echo "[OK] LLM server is reachable."
 else
-  echo "[WARN] Ollama is not reachable at ${OLLAMA_HEALTH_URL}."
-  echo "       Start it with: sudo systemctl start ollama"
-  echo "       (or manually with OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_NUM_PARALLEL=1 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KEEP_ALIVE=5m ollama serve)"
+  LLM_ERR="$(python -c "import json, sys; print(json.loads(sys.argv[1]).get('error') or 'unreachable')" "${LLM_HEALTH_JSON}")"
+  echo "[WARN] LLM server at ${OLLAMA_URL} is not reachable (${LLM_ERR})."
+  if [[ "${OLLAMA_URL}" == *"11434"* ]]; then
+    echo "       Start Ollama with: sudo systemctl start ollama"
+  else
+    echo "       Verify LLM_BASE_URL / LLM_API_KEY in backend/.env and that the provider is running."
+  fi
 fi
 
 # 3. Start Docker databases

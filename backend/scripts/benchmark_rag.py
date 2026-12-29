@@ -62,15 +62,15 @@ def run_benchmark(
             pass
 
         for idx, question in enumerate(questions, start=1):
-            if not shared_session:
-                sess_resp = client.post(f"{api_base}/datasets/{dataset_id}/sessions")
-                sess_resp.raise_for_status()
-                session_id = sess_resp.json()["id"]
-
             t0 = time.perf_counter()
             error = None
             data: dict[str, Any] = {}
             try:
+                if not shared_session or session_id is None:
+                    sess_resp = client.post(f"{api_base}/datasets/{dataset_id}/sessions")
+                    sess_resp.raise_for_status()
+                    session_id = sess_resp.json()["id"]
+
                 resp = client.post(
                     f"{api_base}/chat",
                     json={"query": question, "dataset_id": dataset_id, "session_id": session_id},

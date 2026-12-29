@@ -411,6 +411,7 @@ async def stream_chat_completion(
 
         t0 = time.perf_counter()
         content_chars = 0
+        has_usable_content = False
         reasoning_chars = 0
         finish_reason: Optional[str] = None
         splitter = _InlineThinkSplitter()
@@ -443,6 +444,8 @@ async def stream_chat_completion(
                             reasoning_chars += len(piece)
                         else:
                             content_chars += len(piece)
+                            if piece.strip():
+                                has_usable_content = True
                         yield (kind, piece)
 
             for kind, piece in splitter.flush():
@@ -452,12 +455,18 @@ async def stream_chat_completion(
                     reasoning_chars += len(piece)
                 else:
                     content_chars += len(piece)
+                    if piece.strip():
+                        has_usable_content = True
                 yield (kind, piece)
         except (APIConnectionError, APITimeoutError) as exc:
             raise RuntimeError(
                 f"Lost connection to LLM server at {settings.LLM_BASE_URL} "
                 f"while streaming model '{kwargs['model']}'."
             ) from exc
+        finally:
+            close_method = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+            if close_method is not None:
+                await close_method()
 
         logger.info(
             "[LLM:%s] model=%s | %.0fms | finish=%s | content=%dch | reasoning=%dch",
@@ -472,17 +481,17 @@ async def stream_chat_completion(
         if (
             attempt == 0
             and finish_reason == "length"
-            and content_chars == 0
+            and not has_usable_content
             and reasoning_chars > 0
             and settings.STRUCTURED_DISABLE_THINKING_ON_TRUNCATION
             and not thinking_already_disabled
         ):
             logger.warning(
-                "Streamed thinking exhausted max_tokens with no content; retrying with reasoning_effort='none'."
+                "Streamed thinking exhausted max_tokens with no usable content; retrying with reasoning_effort='none'."
             )
             continue
 
-        if finish_reason == "length" and content_chars == 0:
+        if finish_reason == "length" and not has_usable_content:
             raise RuntimeError(
                 f"LLM stream from model '{kwargs['model']}' was truncated at max_tokens "
                 "before producing a usable answer."

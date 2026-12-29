@@ -444,24 +444,19 @@ def _has_shadow_glyph_noise(text: str) -> bool:
 
 
 def _normalize_pdf_text(text: str) -> str:
-    """Normalize line endings, collapse consecutive duplicate lines, and compact blank lines."""
+    """Normalize line endings and compact excessive blank lines without dropping repeated rows."""
     normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
     out_lines: list[str] = []
-    prev_non_empty: str | None = None
     blank_run = 0
 
     for line in normalized.splitlines():
-        stripped = line.strip()
-        if not stripped:
+        if not line.strip():
             blank_run += 1
             if blank_run <= 2:
                 out_lines.append("")
             continue
         blank_run = 0
-        if stripped == prev_non_empty and len(stripped) > 20:
-            continue
         out_lines.append(line.rstrip())
-        prev_non_empty = stripped
 
     return "\n".join(out_lines).strip()
 
