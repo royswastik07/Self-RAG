@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend:
+    name: Backend checks & unit tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        run: pip install uv
+
+      - name: Install CPU PyTorch and backend dependencies
+        run: |
+          uv pip install --system torch --index-url https://download.pytorch.org/whl/cpu
+          uv pip install --system -r pyproject.toml pytest
+
+      - name: Syntax check backend Python files
+        run: |
+          python -m py_compile \
+            api/main.py \
+            api/routes.py \
+            core/config.py \
+            database/models.py \
+            database/session.py \
+            schemas/schemas.py \
+            services/embeddings.py \
+            services/generation.py \
+            services/hybrid_search.py \
+            services/ingestion.py \
+            services/llm_client.py \
+            services/memory.py \
+            services/observability.py \
+            services/reflection.py \
+            services/reranker.py \
+            services/retrieval.py \
+            services/vector_store.py \
+            scripts/benchmark_rag.py \
+            tests/test_pipeline.py
+
+      - name: Run unit test suite
+        run: pytest -v tests/test_pipeline.py
+
+  frontend:
+    name: Frontend type-check & build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check and build
+        run: npm run build

@@ -64,6 +64,11 @@ class Settings(BaseSettings):
     CHUNK_OVERLAP: int = 200
     TOP_K_RETRIEVAL: int = 20
     TOP_K_RERANK: int = 5
+    HYBRID_SEARCH_ENABLED: bool = True
+    RRF_K: int = 60
+    RRF_DENSE_WEIGHT: float = 1.0
+    RRF_BM25_WEIGHT: float = 1.0
+    BM25_MAX_CORPUS_CHUNKS: int = 5000
     MAX_REFLECTION_ITERATIONS: int = 2
     PRE_GEN_REWRITE_ENABLED: bool = True
     PRE_GEN_MIN_RERANK_SCORE: float = 0.05
